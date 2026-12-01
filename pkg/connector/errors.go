@@ -146,7 +146,7 @@ func wrapLoginError(err error) error {
 	errors.As(err, &httpErr)
 	switch {
 	case httpErr != nil && httpErr.PrimaryUnavailable:
-		mapped = bridgev2.RespError(mautrix.MForbidden.WithMessage("This ChatGPT account doesn't have a Dot yet. Dots are rolling out to ChatGPT Pro, Business Premium and Enterprise, but not in every region. Create yours at chatgpt.com/dots, then connect again."))
+		mapped = bridgev2.RespError{ErrCode: "FI.MAU.CHATGPT_DOTS.NO_DOT", Err: "This ChatGPT account doesn't have a Dot yet. Dots are rolling out to ChatGPT Pro, Business Premium and Enterprise, but not in every region. Create yours at chatgpt.com/dots, then connect again.", StatusCode: http.StatusForbidden}
 	case httpErr != nil && httpErr.Status == http.StatusUnauthorized:
 		mapped = bridgev2.RespError(mautrix.MForbidden.WithMessage("Your ChatGPT session expired. Sign in again."))
 	case httpErr != nil && httpErr.Challenge:
