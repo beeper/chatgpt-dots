@@ -58,6 +58,26 @@ func (c *Client) matrixReplyTarget(msg *bridgev2.MatrixMessage) (string, error) 
 	return "", nil
 }
 
+func (c *Client) answeredPickerReplyTarget(ctx context.Context, state *RoomState, target networkid.MessageID) networkid.MessageID {
+	c.mu.RLock()
+	api := c.api
+	c.mu.RUnlock()
+	if api == nil {
+		return target
+	} else if part, err := c.connector.bridge.DB.Message.GetFirstPartByID(ctx, c.login.ID, target); err != nil || part != nil {
+		return target
+	}
+	answer, err := api.Message(ctx, state.Profile.Room, string(target))
+	if err != nil {
+		c.login.Log.Debug().Err(err).Str("message_id", string(target)).Msg("Could not look up unbridged reply target")
+		return target
+	}
+	if _, ok := answer.OptionPickerSelection(); !ok || answer.Sender != state.HumanMember {
+		return target
+	}
+	return networkid.MessageID(answer.ReplyTo.MessageID)
+}
+
 func nativeReply(m chatgpt.Message, result *bridgev2.ConvertedMessage) {
 	if m.ReplyTo != nil && m.ReplyTo.MessageID != "" {
 		result.ReplyTo = &networkid.MessageOptionalPartID{MessageID: networkid.MessageID(m.ReplyTo.MessageID)}

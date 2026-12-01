@@ -312,6 +312,9 @@ func (c *Client) convertIncoming(ctx context.Context, state *RoomState, portal *
 	}
 	result := &bridgev2.ConvertedMessage{}
 	nativeReply(m, result)
+	if existing == nil && m.Sender == state.DotMember && result.ReplyTo != nil {
+		result.ReplyTo.MessageID = c.answeredPickerReplyTarget(ctx, state, result.ReplyTo.MessageID)
+	}
 	polls := make(map[networkid.PartID]*database.Message)
 	for _, old := range existing {
 		if md, ok := old.Metadata.(*MessageMetadata); ok && len(md.PollOptions) > 0 {
