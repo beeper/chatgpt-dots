@@ -2,6 +2,8 @@ module github.com/beeper/chatgpt-dots
 
 go 1.26.0
 
+toolchain go1.27.0
+
 require (
 	github.com/coder/websocket v1.8.15
 	github.com/gabriel-vasile/mimetype v1.4.15
