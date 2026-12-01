@@ -146,21 +146,21 @@ func wrapLoginError(err error) error {
 	errors.As(err, &httpErr)
 	switch {
 	case httpErr != nil && httpErr.PrimaryUnavailable:
-		mapped = bridgev2.RespError{ErrCode: "FI.MAU.CHATGPT_DOTS.NO_DOT", Err: "This ChatGPT account doesn't have a Dot yet. Dots are rolling out to ChatGPT Pro, Business Premium and Enterprise, but not in every region. Create yours at chatgpt.com/dots, then connect again.", StatusCode: http.StatusForbidden}
+		mapped = bridgev2.RespError{ErrCode: "FI.MAU.CHATGPT_DOTS.NO_DOT", Err: "This ChatGPT account doesn't have a Dot yet. Dots are rolling out to ChatGPT Pro, Business Premium and Enterprise, but not in every region. Create yours at chatgpt.com/dots, then connect again.", StatusCode: http.StatusForbidden}.WithLoginErrorKind(mautrix.LoginErrorKindUserAccount)
 	case httpErr != nil && httpErr.Status == http.StatusUnauthorized:
-		mapped = bridgev2.RespError(mautrix.MForbidden.WithMessage("Your ChatGPT session expired. Sign in again."))
+		mapped = bridgev2.RespError(mautrix.MForbidden.WithMessage("Your ChatGPT session expired. Sign in again.")).WithLoginErrorKind(mautrix.LoginErrorKindUserInput)
 	case httpErr != nil && httpErr.Challenge:
-		mapped = bridgev2.RespError(mautrix.MUnknown.WithMessage("ChatGPT's Cloudflare check blocked the bridge. Try again in a few minutes."))
+		mapped = bridgev2.RespError(mautrix.MUnknown.WithMessage("ChatGPT's Cloudflare check blocked the bridge. Try again in a few minutes.")).WithLoginErrorKind(mautrix.LoginErrorKindRemoteLimit)
 	case httpErr != nil && httpErr.Status == http.StatusForbidden:
 		mapped = bridgev2.RespError(mautrix.MForbidden.WithMessage("ChatGPT denied access while setting up Dots. Try again in a moment."))
 	case httpErr != nil && httpErr.Status == http.StatusTooManyRequests:
-		mapped = bridgev2.RespError(mautrix.MLimitExceeded.WithMessage("ChatGPT is rate limiting requests. Wait a moment and try again.").WithStatus(http.StatusBadRequest))
+		mapped = bridgev2.RespError(mautrix.MLimitExceeded.WithMessage("ChatGPT is rate limiting requests. Wait a moment and try again.").WithStatus(http.StatusBadRequest)).WithLoginErrorKind(mautrix.LoginErrorKindRemoteLimit)
 	case httpErr != nil && httpErr.Status >= 500:
 		mapped = bridgev2.RespError(mautrix.MUnknown.WithMessage("ChatGPT is having server problems. Try again later."))
 	case errors.Is(err, chatgpt.ErrNoPrimaryDot):
-		mapped = bridgev2.RespError(mautrix.MBadState.WithMessage("No Dot is selected in ChatGPT. Pick your Dot at chatgpt.com/dots, then connect again.").WithStatus(http.StatusBadRequest))
+		mapped = bridgev2.RespError(mautrix.MBadState.WithMessage("No Dot is selected in ChatGPT. Pick your Dot at chatgpt.com/dots, then connect again.").WithStatus(http.StatusBadRequest)).WithLoginErrorKind(mautrix.LoginErrorKindUserAccount)
 	case errors.Is(err, errNoBaseline):
-		mapped = bridgev2.RespError(mautrix.MBadState.WithMessage("Send a message to your Dot in ChatGPT first, then connect again.").WithStatus(http.StatusBadRequest))
+		mapped = bridgev2.RespError(mautrix.MBadState.WithMessage("Send a message to your Dot in ChatGPT first, then connect again.").WithStatus(http.StatusBadRequest)).WithLoginErrorKind(mautrix.LoginErrorKindUserAccount)
 	case isTransportError(err):
 		mapped = bridgev2.RespError(mautrix.MUnknown.WithMessage("Couldn't reach ChatGPT. Try again."))
 	default:
