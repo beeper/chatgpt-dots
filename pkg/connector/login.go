@@ -190,7 +190,7 @@ func (l *Login) submit(ctx context.Context, credentials chatgpt.Credentials) (*b
 		return nil, err
 	}
 	if old != nil && old.UserMXID != l.user.MXID {
-		return nil, bridgev2.RespError(mautrix.MForbidden.WithMessage("This ChatGPT account is already connected to another Beeper account."))
+		return nil, bridgev2.RespError(mautrix.MForbidden.WithMessage("This ChatGPT account is already connected to another Beeper account.")).WithLoginErrorKind(mautrix.LoginErrorKindUserAccount)
 	}
 	if l.connector.loggingOut[loginID] {
 		if old != nil {
@@ -245,7 +245,7 @@ func (l *Login) submit(ctx context.Context, credentials chatgpt.Credentials) (*b
 		}
 	}
 	if len(meta.Rooms) > 1 || (len(meta.Rooms) == 1 && meta.Rooms[profiles[0].Room] == nil) {
-		return nil, bridgev2.RespError(mautrix.MBadState.WithMessage("This ChatGPT account's primary Dot is different from the one already connected. Log out of the existing ChatGPT connection to link the new Dot.").WithStatus(http.StatusBadRequest))
+		return nil, bridgev2.RespError(mautrix.MBadState.WithMessage("This ChatGPT account's primary Dot is different from the one already connected. Log out of the existing ChatGPT connection to link the new Dot.").WithStatus(http.StatusBadRequest)).WithLoginErrorKind(mautrix.LoginErrorKindUserAccount)
 	}
 	for _, p := range profiles {
 		room, err := api.Verify(ctx, p)
@@ -261,7 +261,7 @@ func (l *Login) submit(ctx context.Context, credentials chatgpt.Credentials) (*b
 		}
 		if previous := meta.Rooms[p.Room]; previous != nil {
 			if previous.Profile.ID != p.ID || previous.DotMember != state.DotMember || previous.HumanMember != state.HumanMember {
-				return nil, bridgev2.RespError(mautrix.MBadState.WithMessage("Your Dot chat in ChatGPT has changed since it was connected. Log out of the existing ChatGPT connection to link it again.").WithStatus(http.StatusBadRequest))
+				return nil, bridgev2.RespError(mautrix.MBadState.WithMessage("Your Dot chat in ChatGPT has changed since it was connected. Log out of the existing ChatGPT connection to link it again.").WithStatus(http.StatusBadRequest)).WithLoginErrorKind(mautrix.LoginErrorKindUserAccount)
 			}
 		} else {
 			meta.Rooms[p.Room] = state
@@ -284,7 +284,7 @@ func (l *Login) submit(ctx context.Context, credentials chatgpt.Credentials) (*b
 	}
 	login, err := l.user.NewLogin(ctx, &database.UserLogin{ID: loginID, RemoteName: remoteName, RemoteProfile: status.RemoteProfile{Email: api.Identity.Email}, Metadata: meta}, nil)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", bridgev2.RespError(mautrix.MUnknown.WithMessage("Couldn't save the ChatGPT login. Try again.")), err)
+		return nil, fmt.Errorf("%w: %w", bridgev2.RespError(mautrix.MUnknown.WithMessage("Couldn't save the ChatGPT login. Try again.")).WithLoginErrorKind(mautrix.LoginErrorKindInternal), err)
 	}
 	linked = true
 	login.Client.Connect(l.connector.bridge.BackgroundCtx)

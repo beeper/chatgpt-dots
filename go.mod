@@ -1,6 +1,6 @@
 module github.com/beeper/chatgpt-dots
 
-go 1.26.0
+go 1.27.0
 
 require (
 	github.com/coder/websocket v1.8.15
@@ -11,7 +11,7 @@ require (
 	github.com/rs/zerolog v1.35.1
 	github.com/yuin/goldmark v1.8.7
 	go.mau.fi/util v0.11.2-0.20261124193158-ca7820d78067
-	maunium.net/go/mautrix v0.33.1-0.20261124181705-cd9fbdda8ed9
+	maunium.net/go/mautrix v0.33.1-0.20261201134405-8ab817763b0e
 )
 
 require (
