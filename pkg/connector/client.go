@@ -1082,7 +1082,12 @@ func (c *Client) deliver(ctx context.Context, state *RoomState, m chatgpt.Messag
 	c.warnUnrecognized(m, existing)
 	c.prepareThreads(state, &m, existing)
 	if m.Deleted != nil && len(existing) == 0 {
-		return c.clearPending(ctx, m.RequestID)
+		c.mu.RLock()
+		_, pending := c.meta.Pending[m.RequestID]
+		c.mu.RUnlock()
+		if !pending {
+			return nil
+		}
 	}
 	var cleanup func() error
 	done := make(chan struct{}, 1)
