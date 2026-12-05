@@ -1081,6 +1081,14 @@ func (c *Client) deliver(ctx context.Context, state *RoomState, m chatgpt.Messag
 	}
 	c.warnUnrecognized(m, existing)
 	c.prepareThreads(state, &m, existing)
+	if m.Deleted != nil && len(existing) == 0 {
+		c.mu.RLock()
+		_, pending := c.meta.Pending[m.RequestID]
+		c.mu.RUnlock()
+		if !pending {
+			return nil
+		}
+	}
 	var cleanup func() error
 	done := make(chan struct{}, 1)
 	meta := simplevent.EventMeta{Type: bridgev2.RemoteEventMessageUpsert, PortalKey: c.key(state), Sender: sender, Timestamp: m.Created, PostHandleFunc: func(context.Context, *bridgev2.Portal) {

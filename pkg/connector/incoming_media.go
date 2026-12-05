@@ -247,7 +247,6 @@ func expectedIncomingParts(m chatgpt.Message, existing []*database.Message) map[
 		}
 	}
 	if m.Deleted != nil {
-		parts["deleted"] = true
 		return parts
 	}
 	if len(attachments) == 0 {
@@ -334,7 +333,7 @@ func (c *Client) convertIncoming(ctx context.Context, state *RoomState, portal *
 	}
 	attachments := mappedAttachments(m, existing)
 	caption := captionPart(m, attachments, existing)
-	if m.Deleted == nil && m.Content.Text == "" && m.Content.Elicitation == nil && len(attachments) == 0 {
+	if m.Deleted != nil || (m.Content.Text == "" && m.Content.Elicitation == nil && len(attachments) == 0) {
 		return result, nil
 	}
 	c.mu.RLock()
@@ -342,10 +341,10 @@ func (c *Client) convertIncoming(ctx context.Context, state *RoomState, portal *
 	c.mu.RUnlock()
 	add := func(id networkid.PartID, content *event.MessageEventContent, thread *chatgpt.ThreadStatus, attachment *incomingAttachment, media *event.MessageEventContent) {
 		confirmation := ""
-		if m.Deleted == nil && m.Sender == state.DotMember {
+		if m.Sender == state.DotMember {
 			confirmation = m.Content.Elicitation.Definition()
 		}
-		part := &bridgev2.ConvertedMessagePart{ID: id, Type: event.EventMessage, Content: content, DBMetadata: &MessageMetadata{Attachment: attachment, Media: media, Caption: attachment != nil && id == caption, Updated: m.Updated, Confirmation: confirmation, Revision: revisions[id], Thread: thread, TextAnchor: attachment == nil && m.Deleted == nil, OutgoingMedia: id == "" && outgoingMediaAnchor(existing) && m.Deleted == nil}}
+		part := &bridgev2.ConvertedMessagePart{ID: id, Type: event.EventMessage, Content: content, DBMetadata: &MessageMetadata{Attachment: attachment, Media: media, Caption: attachment != nil && id == caption, Updated: m.Updated, Confirmation: confirmation, Revision: revisions[id], Thread: thread, TextAnchor: attachment == nil, OutgoingMedia: id == "" && outgoingMediaAnchor(existing)}}
 		if poll := polls[id]; poll != nil {
 			md := poll.Metadata.(*MessageMetadata)
 			part.Type, part.DontBridge = event.EventUnstablePollStart, true
@@ -364,16 +363,11 @@ func (c *Client) convertIncoming(ctx context.Context, state *RoomState, portal *
 		result.Parts = append(result.Parts, part)
 	}
 	text := confirmationText(m, c.connector.bridge.Config.CommandPrefix)
-	if m.Deleted != nil || len(attachments) == 0 {
+	if len(attachments) == 0 {
 		partID := textPartID(m, existing)
-		if m.Deleted != nil {
-			partID = "deleted"
-		}
 		if !current[partID] {
 			content := renderText(text)
-			if m.Deleted != nil {
-				content = &event.MessageEventContent{MsgType: event.MsgNotice, Body: "[Message deleted in ChatGPT]"}
-			} else if polls[partID] == nil && len(answers) == 0 {
+			if polls[partID] == nil && len(answers) == 0 {
 				content.BeeperLinkPreviews = c.linkPreviews(ctx, api, portal, intent, m)
 			}
 			add(partID, content, nil, nil, nil)
