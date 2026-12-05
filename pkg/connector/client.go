@@ -1076,6 +1076,9 @@ func (c *Client) deliver(ctx context.Context, state *RoomState, m chatgpt.Messag
 	if err != nil {
 		return err
 	}
+	if m.Deleted != nil && len(existing) == 0 {
+		return nil
+	}
 	if incomingStale(m, existing) {
 		return c.clearPending(ctx, m.RequestID)
 	}
