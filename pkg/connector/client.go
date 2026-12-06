@@ -1444,7 +1444,7 @@ func (c *Client) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMe
 }
 
 func (c *Client) sendResponse(m chatgpt.Message, media bool, generation context.Context) *bridgev2.MatrixMessageResponse {
-	return &bridgev2.MatrixMessageResponse{DB: &database.Message{ID: networkid.MessageID(m.ID), SenderID: c.GetUserID(), ThreadRoot: networkid.MessageID(m.ReplyRootMessageID), Timestamp: m.Created, Metadata: &MessageMetadata{Revision: textRevision(m, revision(m)), OutgoingMedia: media}}, PostSave: func(ctx context.Context, _ *database.Message) {
+	return &bridgev2.MatrixMessageResponse{DB: &database.Message{ID: networkid.MessageID(m.ID), SenderID: c.GetUserID(), Timestamp: m.Created, Metadata: &MessageMetadata{Revision: textRevision(m, revision(m)), OutgoingMedia: media}}, PostSave: func(ctx context.Context, _ *database.Message) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		// The framework calls PostSave after this client's handler has returned.
