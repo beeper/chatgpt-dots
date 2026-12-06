@@ -13,6 +13,7 @@ import (
 	"github.com/beeper/chatgpt-dots/pkg/chatgpt"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
+	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/event"
 )
 
@@ -29,8 +30,8 @@ func TestIncomingQuotedReply(t *testing.T) {
 	if converted.ReplyTo == nil || converted.ReplyTo.MessageID != "original" {
 		t.Fatalf("missing native reply target: %+v", converted.ReplyTo)
 	}
-	if converted.ThreadRoot == nil || *converted.ThreadRoot != "root" {
-		t.Fatalf("missing native reply root: %+v", converted.ThreadRoot)
+	if converted.ThreadRoot != nil {
+		t.Fatalf("inline native reply became a Matrix thread: %+v", converted.ThreadRoot)
 	}
 	if len(converted.Parts) != 1 || converted.Parts[0].Content.Body != "An answer" {
 		t.Fatalf("reply changed the message: %+v", converted.Parts)
@@ -100,7 +101,7 @@ func TestOutgoingReplyReconcilesWithoutResending(t *testing.T) {
 	client = login.Client.(*Client)
 	client.api, client.runContext = oldAPI, context.Background()
 	response, err := client.HandleMatrixMessage(context.Background(), message)
-	if err != nil || response == nil || response.DB.ID != "accepted" || response.DB.ThreadRoot != "root" || posts != 1 {
+	if err != nil || response == nil || response.DB.ID != "accepted" || response.DB.ThreadRoot != "" || posts != 1 {
 		t.Fatalf("uncertain reply was resent or not reconciled: %+v %v posts=%d", response, err, posts)
 	}
 	other := *target
@@ -112,5 +113,18 @@ func TestOutgoingReplyReconcilesWithoutResending(t *testing.T) {
 	other.Room.Receiver = "other-account"
 	if _, err = client.HandleMatrixMessage(context.Background(), message); err == nil || posts != 1 {
 		t.Fatal("reply crossed the account boundary")
+	}
+}
+
+func TestNativeReplyRelations(t *testing.T) {
+	rootOnly := bridgev2.ConvertedMessage{}
+	nativeReply(chatgpt.Message{ID: "reply", ReplyRootMessageID: "root"}, &rootOnly, nil)
+	if rootOnly.ReplyTo == nil || rootOnly.ReplyTo.MessageID != "root" || rootOnly.ThreadRoot != nil {
+		t.Fatalf("reply with only a root wasn't bridged as a reply to it: %+v", rootOnly)
+	}
+	alreadyThreaded := bridgev2.ConvertedMessage{}
+	nativeReply(chatgpt.Message{ID: "reply", ReplyTo: &chatgpt.ReplyTarget{MessageID: "original"}, ReplyRootMessageID: "root"}, &alreadyThreaded, []*database.Message{{ID: "reply", ThreadRoot: "root"}})
+	if alreadyThreaded.ThreadRoot == nil || *alreadyThreaded.ThreadRoot != "root" {
+		t.Fatalf("message already bridged into a thread lost it: %+v", alreadyThreaded)
 	}
 }

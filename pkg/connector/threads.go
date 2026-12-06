@@ -62,8 +62,10 @@ func (c *Client) bridgeTaskItems(ctx context.Context, api *chatgpt.Client, watch
 		return err
 	}
 	root := networkid.MessageID(watch.Message.ID)
-	if watch.Message.ReplyRootMessageID != "" {
-		root = networkid.MessageID(watch.Message.ReplyRootMessageID)
+	if card, err := c.connector.bridge.DB.Message.GetFirstPartByID(ctx, c.login.ID, root); err != nil {
+		return err
+	} else if card != nil && card.ThreadRoot != "" {
+		root = card.ThreadRoot
 	}
 	for _, turn := range turns {
 		for _, item := range turn.Items {

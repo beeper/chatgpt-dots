@@ -310,7 +310,7 @@ func (c *Client) convertIncoming(ctx context.Context, state *RoomState, portal *
 		}
 	}
 	result := &bridgev2.ConvertedMessage{}
-	nativeReply(m, result)
+	nativeReply(m, result, existing)
 	if existing == nil && m.Sender == state.DotMember && result.ReplyTo != nil {
 		result.ReplyTo.MessageID = c.answeredPickerReplyTarget(ctx, state, result.ReplyTo.MessageID)
 	}
