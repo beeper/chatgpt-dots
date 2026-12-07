@@ -146,6 +146,16 @@ func TestConfirmationCommandPersistenceAndOwnership(t *testing.T) {
 			}
 			login.Metadata = saved.Metadata
 			client.meta = saved.Metadata.(*LoginMetadata)
+			var decisionKey string
+			for key := range client.meta.Confirmations {
+				if strings.ContainsRune(key, 0) {
+					t.Fatal("decision key contains a null byte, which PostgreSQL JSONB rejects")
+				}
+				decisionKey = key
+			}
+			if decisionKey == "" {
+				t.Fatal("decision reservation was not persisted")
+			}
 			fingerprint = "rotated"
 			ce.EventID = "$retry"
 			_, _, _ = connector.runConfirmationCommand(ce)
@@ -156,6 +166,15 @@ func TestConfirmationCommandPersistenceAndOwnership(t *testing.T) {
 			if posts != 1 {
 				t.Fatal("retry, reversal or check re-submitted decision")
 			}
+			legacyKey := room.Profile.Room + "\x00" + string(target.ID) + "\x00" + target.Metadata.(*MessageMetadata).Confirmation
+			client.meta.Confirmations[legacyKey] = client.meta.Confirmations[decisionKey]
+			delete(client.meta.Confirmations, decisionKey)
+			ce.Command = "accept"
+			_, uncertain, err = connector.runConfirmationCommand(ce)
+			if posts != 1 || (outcome == "applied") != (err == nil) || uncertain != (outcome != "applied") {
+				t.Fatalf("legacy reservation: posts=%d uncertain=%v err=%v", posts, uncertain, err)
+			}
+			ce.Command = "check"
 			ce.User = &bridgev2.User{User: &database.User{MXID: "@other:test"}}
 			if _, _, err = connector.runConfirmationCommand(ce); err == nil {
 				t.Fatal("another account could inspect confirmation")
