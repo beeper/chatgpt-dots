@@ -199,6 +199,7 @@ type HTTPError struct {
 	Status             int
 	Path               string
 	Detail             string
+	Code               string
 	Body               string
 	Challenge          bool
 	PrimaryUnavailable bool
@@ -215,9 +216,14 @@ func newHTTPError(resp *http.Response) *HTTPError {
 		Detail json.RawMessage `json:"detail"`
 		Error  struct {
 			Message string `json:"message"`
+			Code    string `json:"code"`
 		} `json:"error"`
 	}
-	if json.Unmarshal(raw, &body) == nil && len(body.Detail) > 0 {
+	decoded := json.Unmarshal(raw, &body) == nil
+	if decoded {
+		failure.Code = body.Error.Code
+	}
+	if decoded && len(body.Detail) > 0 {
 		failure.Body = strings.TrimSpace(string(body.Detail))
 	} else {
 		failure.Body = strings.TrimSpace(string(raw))

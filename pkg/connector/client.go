@@ -182,6 +182,8 @@ func (c *Client) stateVia(err error, proxyHost string) bool {
 		switch {
 		case httpErr.Status == http.StatusUnauthorized:
 			state = badCredentialsState(stateAuthExpired, err)
+		case httpErr.Status == http.StatusPaymentRequired && httpErr.Code == "deactivated_workspace":
+			state = badCredentialsState(stateWorkspaceDeactivated, err)
 		case httpErr.Challenge:
 			state.Error = stateCloudflareChallenge
 		case httpErr.Status == http.StatusForbidden:

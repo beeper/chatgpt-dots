@@ -29,6 +29,7 @@ const (
 	stateRestoreFailed           status.BridgeStateErrorCode = "chatgpt-restore-failed"
 	stateDotUnavailable          status.BridgeStateErrorCode = "chatgpt-dot-unavailable"
 	stateDotMissing              status.BridgeStateErrorCode = "chatgpt-dot-missing"
+	stateWorkspaceDeactivated    status.BridgeStateErrorCode = "chatgpt-workspace-deactivated"
 )
 
 func init() {
@@ -48,6 +49,7 @@ func init() {
 		stateRestoreFailed:           "Couldn't restore the previous ChatGPT login, sign in with the original account",
 		stateDotUnavailable:          "Your linked Dot is no longer in ChatGPT, sign in again to connect your current Dot",
 		stateDotMissing:              "ChatGPT can't find your Dot right now, retrying",
+		stateWorkspaceDeactivated:    "Your ChatGPT workspace is deactivated, reactivate it or sign in with another ChatGPT account",
 	})
 }
 
