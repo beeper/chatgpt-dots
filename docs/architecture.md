@@ -108,8 +108,10 @@ option as a reply carrying `option_picker.selection`, the same message ChatGPT's
 app sends, once and without retry. Those replies are hidden like in ChatGPT, and
 the poll ends when one exists or the picker's `selected` is set.
 
-The login metadata reserves the decision before submission. Only a provider
-`applied` response is reported as confirmation. An ambiguous response remains
-reserved across restart and can be inspected without repeating the POST.
+The login metadata reserves the decision before submission using a hashed key
+that works in PostgreSQL and SQLite. Existing SQLite reservations remain valid
+after upgrading. Only a provider `applied` response is reported as confirmation.
+An ambiguous response remains reserved across restart and can be inspected
+without repeating the POST.
 
 See the [README](../README.md) for supported features and limitations.

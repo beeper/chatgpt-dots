@@ -311,10 +311,7 @@ func (c *Client) answerConfirmation(parent context.Context, portal *bridgev2.Por
 	if observed.Elicitation.Definition() != metadata.Confirmation {
 		return "", false, errors.New("This confirmation changed; use the updated card or open ChatGPT")
 	}
-	key := room.Profile.Room + "\x00" + string(target.ID) + "\x00" + metadata.Confirmation
-	c.mu.RLock()
-	previous, reserved := c.meta.Confirmations[key]
-	c.mu.RUnlock()
+	key, previous, reserved := c.lookupDecision(room.Profile.Room, target.ID, metadata.Confirmation)
 	if command == "check" {
 		if reserved && previous.Applied {
 			return "ChatGPT confirmed this decision: " + decisionName(observed.Elicitation, previous.Action) + ".", false, nil
@@ -378,6 +375,21 @@ func decisionName(e *chatgpt.Elicitation, command string) string {
 		}
 	}
 	return command
+}
+
+func (c *Client) lookupDecision(roomID string, messageID networkid.MessageID, definition string) (string, ConfirmationAction, bool) {
+	legacyKey := roomID + "\x00" + string(messageID) + "\x00" + definition
+	hash := sha256.Sum256([]byte(legacyKey))
+	key := hex.EncodeToString(hash[:])
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	previous, reserved := c.meta.Confirmations[key]
+	if !reserved {
+		// SQLite could store the old key. Honor those reservations on upgrade.
+		previous, reserved = c.meta.Confirmations[legacyKey]
+	}
+	return key, previous, reserved
 }
 
 func (c *Client) submitDecision(ctx context.Context, key string, operation ConfirmationAction, submit func() (bool, error)) (bool, error) {
@@ -509,10 +521,7 @@ func (c *Client) answerOptionPicker(ctx context.Context, api *chatgpt.Client, ro
 	if !ok || current.Deleted != nil || current.Sender != room.DotMember || optionPickerDefinition(*current, picker) != definition || choice >= len(picker.Options) {
 		return "", false, errors.New("This question changed; check it in ChatGPT")
 	}
-	key := room.Profile.Room + "\x00" + string(target.ID) + "\x00" + definition
-	c.mu.RLock()
-	previous, reserved := c.meta.Confirmations[key]
-	c.mu.RUnlock()
+	key, previous, reserved := c.lookupDecision(room.Profile.Room, target.ID, definition)
 	if reserved {
 		if previous.Action == command && previous.Applied {
 			return "ChatGPT already has this answer.", false, nil
