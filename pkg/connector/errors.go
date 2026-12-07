@@ -29,7 +29,10 @@ const (
 	stateRestoreFailed           status.BridgeStateErrorCode = "chatgpt-restore-failed"
 	stateDotUnavailable          status.BridgeStateErrorCode = "chatgpt-dot-unavailable"
 	stateDotMissing              status.BridgeStateErrorCode = "chatgpt-dot-missing"
+	stateWorkspaceDeactivated    status.BridgeStateErrorCode = "chatgpt-workspace-deactivated"
 )
+
+const workspaceDeactivatedMessage = "Your ChatGPT workspace is deactivated, reactivate it or sign in with another ChatGPT account"
 
 func init() {
 	status.BridgeStateHumanErrors.Update(status.BridgeStateErrorMap{
@@ -48,6 +51,7 @@ func init() {
 		stateRestoreFailed:           "Couldn't restore the previous ChatGPT login, sign in with the original account",
 		stateDotUnavailable:          "Your linked Dot is no longer in ChatGPT, sign in again to connect your current Dot",
 		stateDotMissing:              "ChatGPT can't find your Dot right now, retrying",
+		stateWorkspaceDeactivated:    workspaceDeactivatedMessage,
 	})
 }
 
@@ -149,6 +153,8 @@ func wrapLoginError(err error) error {
 		mapped = bridgev2.RespError{ErrCode: "FI.MAU.CHATGPT_DOTS.NO_DOT", Err: "This ChatGPT account doesn't have a Dot yet. Dots are rolling out to ChatGPT Pro, Business Premium and Enterprise, but not in every region. Create yours at chatgpt.com/dots, then connect again.", StatusCode: http.StatusForbidden}.WithLoginErrorKind(mautrix.LoginErrorKindUserAccount)
 	case httpErr != nil && httpErr.Status == http.StatusUnauthorized:
 		mapped = bridgev2.RespError(mautrix.MForbidden.WithMessage("Your ChatGPT session expired. Sign in again.")).WithLoginErrorKind(mautrix.LoginErrorKindUserInput)
+	case httpErr != nil && httpErr.Status == http.StatusPaymentRequired && httpErr.Code == "deactivated_workspace":
+		mapped = bridgev2.RespError(mautrix.MForbidden.WithMessage(workspaceDeactivatedMessage + ".")).WithLoginErrorKind(mautrix.LoginErrorKindUserAccount)
 	case httpErr != nil && httpErr.Challenge:
 		mapped = bridgev2.RespError(mautrix.MUnknown.WithMessage("ChatGPT's Cloudflare check blocked the bridge. Try again in a few minutes.")).WithLoginErrorKind(mautrix.LoginErrorKindRemoteLimit)
 	case httpErr != nil && httpErr.Status == http.StatusForbidden:
