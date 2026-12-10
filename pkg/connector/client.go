@@ -17,6 +17,7 @@ import (
 	"github.com/beeper/chatgpt-dots/pkg/chatgpt"
 	"github.com/google/uuid"
 	"go.mau.fi/util/ptr"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -1217,6 +1218,9 @@ func (c *Client) deliver(ctx context.Context, state *RoomState, m chatgpt.Messag
 	if !result.Success || result.Ignored {
 		if err := conversionFailure(); err != nil {
 			return err
+		}
+		if httpErr := (mautrix.HTTPError{}); errors.As(result.Error, &httpErr) && httpErr.IsStatus(http.StatusRequestEntityTooLarge) {
+			return messageError{result.Error}
 		}
 		return errors.New("bridge could not queue remote message; checkpoint retained")
 	}
