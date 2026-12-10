@@ -42,9 +42,15 @@ type linkAttachment struct {
 	Site           json.RawMessage `json:"site"`
 }
 
+const (
+	maxLinkPreviewsSize      = 16 * 1024
+	linkPreviewImageSizeHint = 1024
+)
+
 func (c *Client) linkPreviews(ctx context.Context, api *chatgpt.Client, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, m chatgpt.Message) []*event.BeeperLinkPreview {
 	var previews []*event.BeeperLinkPreview
 	seen := make(map[string]bool)
+	size := 2
 	for _, raw := range m.Content.Attachments {
 		var link linkAttachment
 		if json.Unmarshal(raw, &link) != nil || link.Type != "link" || link.ConversationID != "" || link.AutomationID != "" || len(link.Site) > 0 && string(link.Site) != "null" || seen[link.URL] {
@@ -57,7 +63,19 @@ func (c *Client) linkPreviews(ctx context.Context, api *chatgpt.Client, portal *
 		}
 		seen[link.URL] = true
 		preview := &event.BeeperLinkPreview{MatchedURL: link.URL, LinkPreview: event.LinkPreview{CanonicalURL: link.URL, Title: title, Description: strings.TrimSpace(link.Description)}}
-		if link.ThumbnailURL != "" && api != nil {
+		withImage := link.ThumbnailURL != "" && api != nil
+		needed := previewSize(preview)
+		if withImage {
+			needed += linkPreviewImageSizeHint
+		}
+		if size+needed > maxLinkPreviewsSize {
+			c.login.Log.Debug().
+				Str("message_id", m.ID).
+				Int("bridged_previews", len(previews)).
+				Msg("Dropping ChatGPT link previews that don't fit in a Matrix event")
+			break
+		}
+		if withImage {
 			image, err := api.LinkThumbnail(ctx, link.ThumbnailURL)
 			if err == nil {
 				preview.ImageURL, preview.ImageEncryption, err = intent.UploadMedia(ctx, portal.MXID, image.Data, "", image.MIME)
@@ -69,9 +87,15 @@ func (c *Client) linkPreviews(ctx context.Context, api *chatgpt.Client, portal *
 				preview.ImageWidth, preview.ImageHeight = event.IntOrString(image.Width), event.IntOrString(image.Height)
 			}
 		}
+		size += previewSize(preview)
 		previews = append(previews, preview)
 	}
 	return previews
+}
+
+func previewSize(preview *event.BeeperLinkPreview) int {
+	data, _ := json.Marshal(preview)
+	return len(data) + 1
 }
 
 func messageAttachments(m chatgpt.Message) []incomingAttachment {
