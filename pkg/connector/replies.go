@@ -79,11 +79,18 @@ func (c *Client) answeredPickerReplyTarget(ctx context.Context, state *RoomState
 }
 
 func (c *Client) replyTargetThread(ctx context.Context, state *RoomState, target networkid.MessageID) (*networkid.MessageID, error) {
-	if part, err := c.connector.bridge.DB.Message.GetFirstPartByID(ctx, c.login.ID, target); err != nil || part == nil {
+	parts, err := c.connector.bridge.DB.Message.GetAllPartsByID(ctx, c.login.ID, target)
+	if err != nil || len(parts) == 0 {
 		return nil, err
-	} else if part.ThreadRoot != "" {
-		return &part.ThreadRoot, nil
-	} else if last, err := c.connector.bridge.DB.Message.GetLastThreadMessage(ctx, c.key(state), target); err != nil || last == nil || last.ThreadRoot == "" {
+	}
+	for _, part := range parts {
+		if part.ThreadRoot != "" {
+			return &part.ThreadRoot, nil
+		} else if md, ok := part.Metadata.(*MessageMetadata); ok && md.Attachment != nil && md.Attachment.Type == "thread" {
+			return nil, nil
+		}
+	}
+	if last, err := c.connector.bridge.DB.Message.GetLastThreadMessage(ctx, c.key(state), target); err != nil || last == nil || last.ThreadRoot == "" {
 		return nil, err
 	}
 	return &target, nil
