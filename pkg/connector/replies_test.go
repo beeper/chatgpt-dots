@@ -12,7 +12,6 @@ import (
 
 	"github.com/beeper/chatgpt-dots/pkg/chatgpt"
 	"maunium.net/go/mautrix/bridgev2"
-	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/event"
 )
@@ -22,18 +21,18 @@ func TestIncomingQuotedReply(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"id":"reply","account_user_id":"dot","content":{"text":"An answer"},"reply_to":{"message_id":"original"},"reply_root_message_id":"root"}`), &message); err != nil {
 		t.Fatal(err)
 	}
-	client := &Client{connector: &Connector{bridge: &bridgev2.Bridge{Config: &bridgeconfig.BridgeConfig{CommandPrefix: "!dots"}}}}
-	converted, err := client.convertIncoming(context.Background(), &RoomState{DotMember: "dot"}, nil, nil, message, nil)
+	client, portal, _ := interactionClient(t, nil)
+	converted, err := client.convertIncoming(context.Background(), client.meta.Rooms["room"], portal, nil, message, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if converted.ReplyTo == nil || converted.ReplyTo.MessageID != "original" {
 		t.Fatalf("missing native reply target: %+v", converted.ReplyTo)
 	}
-	if converted.ThreadRoot == nil || *converted.ThreadRoot != "root" {
-		t.Fatalf("native reply left its thread: %+v", converted.ThreadRoot)
+	if converted.ThreadRoot != nil {
+		t.Fatalf("inline native reply became a Matrix thread: %+v", converted.ThreadRoot)
 	}
-	if len(converted.Parts) != 1 || converted.Parts[0].Content.Body != "An answer" || !converted.Parts[0].Content.BeeperBroadcastOutsideThread {
+	if len(converted.Parts) != 1 || converted.Parts[0].Content.Body != "An answer" {
 		t.Fatalf("reply changed the message: %+v", converted.Parts)
 	}
 }
@@ -119,7 +118,7 @@ func TestOutgoingReplyReconcilesWithoutResending(t *testing.T) {
 func TestNativeReplyRelations(t *testing.T) {
 	rootOnly := bridgev2.ConvertedMessage{}
 	nativeReply(chatgpt.Message{ID: "reply", ReplyRootMessageID: "root"}, &rootOnly, nil)
-	if rootOnly.ReplyTo == nil || rootOnly.ReplyTo.MessageID != "root" || rootOnly.ThreadRoot == nil || *rootOnly.ThreadRoot != "root" {
+	if rootOnly.ReplyTo == nil || rootOnly.ReplyTo.MessageID != "root" || rootOnly.ThreadRoot != nil {
 		t.Fatalf("reply with only a root wasn't bridged as a reply to it: %+v", rootOnly)
 	}
 	alreadyThreaded := bridgev2.ConvertedMessage{}

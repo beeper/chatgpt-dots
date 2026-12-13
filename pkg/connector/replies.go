@@ -78,7 +78,21 @@ func (c *Client) answeredPickerReplyTarget(ctx context.Context, state *RoomState
 	return networkid.MessageID(answer.ReplyTo.MessageID)
 }
 
-func nativeReply(m chatgpt.Message, result *bridgev2.ConvertedMessage, existing []*database.Message) (broadcast bool) {
+func (c *Client) replyTargetThread(ctx context.Context, state *RoomState, target networkid.MessageID) (*networkid.MessageID, error) {
+	if part, err := c.connector.bridge.DB.Message.GetFirstPartByID(ctx, c.login.ID, target); err != nil || part == nil {
+		return nil, err
+	} else if part.ThreadRoot != "" {
+		return &part.ThreadRoot, nil
+	} else if last, err := c.connector.bridge.DB.Message.GetLastThreadMessage(ctx, c.key(state), target); err != nil || last == nil || last.ThreadRoot == "" {
+		return nil, err
+	}
+	return &target, nil
+}
+
+// ChatGPT shows Dot replies inline in the main chat, so they bridge as plain
+// replies. Messages bridged into a Matrix thread before that keep their thread
+// so later parts stay with the rest of the message.
+func nativeReply(m chatgpt.Message, result *bridgev2.ConvertedMessage, existing []*database.Message) {
 	target := m.ReplyRootMessageID
 	if m.ReplyTo != nil && m.ReplyTo.MessageID != "" {
 		target = m.ReplyTo.MessageID
@@ -90,14 +104,7 @@ func nativeReply(m chatgpt.Message, result *bridgev2.ConvertedMessage, existing 
 		if part.ThreadRoot != "" {
 			root := part.ThreadRoot
 			result.ThreadRoot = &root
-			md, ok := part.Metadata.(*MessageMetadata)
-			return ok && md.Broadcast
+			return
 		}
 	}
-	if len(existing) == 0 && len(m.Threads) == 0 && m.ReplyRootMessageID != "" && m.ReplyRootMessageID != m.ID {
-		root := networkid.MessageID(m.ReplyRootMessageID)
-		result.ThreadRoot = &root
-		return true
-	}
-	return false
 }
