@@ -30,10 +30,10 @@ func TestIncomingQuotedReply(t *testing.T) {
 	if converted.ReplyTo == nil || converted.ReplyTo.MessageID != "original" {
 		t.Fatalf("missing native reply target: %+v", converted.ReplyTo)
 	}
-	if converted.ThreadRoot != nil {
-		t.Fatalf("inline native reply became a Matrix thread: %+v", converted.ThreadRoot)
+	if converted.ThreadRoot == nil || *converted.ThreadRoot != "root" {
+		t.Fatalf("native reply left its thread: %+v", converted.ThreadRoot)
 	}
-	if len(converted.Parts) != 1 || converted.Parts[0].Content.Body != "An answer" {
+	if len(converted.Parts) != 1 || converted.Parts[0].Content.Body != "An answer" || !converted.Parts[0].Content.BeeperBroadcastOutsideThread {
 		t.Fatalf("reply changed the message: %+v", converted.Parts)
 	}
 }
@@ -119,7 +119,7 @@ func TestOutgoingReplyReconcilesWithoutResending(t *testing.T) {
 func TestNativeReplyRelations(t *testing.T) {
 	rootOnly := bridgev2.ConvertedMessage{}
 	nativeReply(chatgpt.Message{ID: "reply", ReplyRootMessageID: "root"}, &rootOnly, nil)
-	if rootOnly.ReplyTo == nil || rootOnly.ReplyTo.MessageID != "root" || rootOnly.ThreadRoot != nil {
+	if rootOnly.ReplyTo == nil || rootOnly.ReplyTo.MessageID != "root" || rootOnly.ThreadRoot == nil || *rootOnly.ThreadRoot != "root" {
 		t.Fatalf("reply with only a root wasn't bridged as a reply to it: %+v", rootOnly)
 	}
 	alreadyThreaded := bridgev2.ConvertedMessage{}

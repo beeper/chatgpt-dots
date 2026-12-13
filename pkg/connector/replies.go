@@ -78,10 +78,7 @@ func (c *Client) answeredPickerReplyTarget(ctx context.Context, state *RoomState
 	return networkid.MessageID(answer.ReplyTo.MessageID)
 }
 
-// ChatGPT shows Dot replies inline in the main chat, so they bridge as plain
-// replies. Messages bridged into a Matrix thread before that keep their thread
-// so later parts stay with the rest of the message.
-func nativeReply(m chatgpt.Message, result *bridgev2.ConvertedMessage, existing []*database.Message) {
+func nativeReply(m chatgpt.Message, result *bridgev2.ConvertedMessage, existing []*database.Message) (broadcast bool) {
 	target := m.ReplyRootMessageID
 	if m.ReplyTo != nil && m.ReplyTo.MessageID != "" {
 		target = m.ReplyTo.MessageID
@@ -93,7 +90,14 @@ func nativeReply(m chatgpt.Message, result *bridgev2.ConvertedMessage, existing 
 		if part.ThreadRoot != "" {
 			root := part.ThreadRoot
 			result.ThreadRoot = &root
-			return
+			md, ok := part.Metadata.(*MessageMetadata)
+			return ok && md.Broadcast
 		}
 	}
+	if len(existing) == 0 && len(m.Threads) == 0 && m.ReplyRootMessageID != "" && m.ReplyRootMessageID != m.ID {
+		root := networkid.MessageID(m.ReplyRootMessageID)
+		result.ThreadRoot = &root
+		return true
+	}
+	return false
 }

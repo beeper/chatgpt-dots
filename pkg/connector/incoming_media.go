@@ -310,7 +310,7 @@ func (c *Client) convertIncoming(ctx context.Context, state *RoomState, portal *
 		}
 	}
 	result := &bridgev2.ConvertedMessage{}
-	nativeReply(m, result, existing)
+	broadcast := nativeReply(m, result, existing)
 	if existing == nil && m.Sender == state.DotMember && result.ReplyTo != nil {
 		result.ReplyTo.MessageID = c.answeredPickerReplyTarget(ctx, state, result.ReplyTo.MessageID)
 	}
@@ -344,7 +344,8 @@ func (c *Client) convertIncoming(ctx context.Context, state *RoomState, portal *
 		if m.Sender == state.DotMember {
 			confirmation = m.Content.Elicitation.Definition()
 		}
-		part := &bridgev2.ConvertedMessagePart{ID: id, Type: event.EventMessage, Content: content, DBMetadata: &MessageMetadata{Attachment: attachment, Media: media, Caption: attachment != nil && id == caption, Updated: m.Updated, Confirmation: confirmation, Revision: revisions[id], Thread: thread, TextAnchor: attachment == nil, OutgoingMedia: id == "" && outgoingMediaAnchor(existing)}}
+		part := &bridgev2.ConvertedMessagePart{ID: id, Type: event.EventMessage, Content: content, DBMetadata: &MessageMetadata{Attachment: attachment, Media: media, Caption: attachment != nil && id == caption, Updated: m.Updated, Confirmation: confirmation, Revision: revisions[id], Thread: thread, TextAnchor: attachment == nil, OutgoingMedia: id == "" && outgoingMediaAnchor(existing), Broadcast: broadcast}}
+		content.BeeperBroadcastOutsideThread = broadcast
 		if poll := polls[id]; poll != nil {
 			md := poll.Metadata.(*MessageMetadata)
 			part.Type, part.DontBridge = event.EventUnstablePollStart, true

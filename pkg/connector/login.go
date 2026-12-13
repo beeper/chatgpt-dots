@@ -82,6 +82,7 @@ type MessageMetadata struct {
 	TextAnchor    bool                       `json:"text_anchor,omitempty"`
 	Revision      string                     `json:"revision"`
 	Thread        *chatgpt.ThreadStatus      `json:"thread,omitempty"`
+	Broadcast     bool                       `json:"broadcast,omitempty"`
 }
 type Login struct {
 	connector *Connector
