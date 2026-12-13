@@ -78,6 +78,24 @@ func (c *Client) answeredPickerReplyTarget(ctx context.Context, state *RoomState
 	return networkid.MessageID(answer.ReplyTo.MessageID)
 }
 
+func (c *Client) replyTargetThread(ctx context.Context, state *RoomState, target networkid.MessageID) (*networkid.MessageID, error) {
+	parts, err := c.connector.bridge.DB.Message.GetAllPartsByID(ctx, c.login.ID, target)
+	if err != nil || len(parts) == 0 {
+		return nil, err
+	}
+	for _, part := range parts {
+		if part.ThreadRoot != "" {
+			return &part.ThreadRoot, nil
+		} else if md, ok := part.Metadata.(*MessageMetadata); ok && md.Attachment != nil && md.Attachment.Type == "thread" {
+			return nil, nil
+		}
+	}
+	if last, err := c.connector.bridge.DB.Message.GetLastThreadMessage(ctx, c.key(state), target); err != nil || last == nil || last.ThreadRoot == "" {
+		return nil, err
+	}
+	return &target, nil
+}
+
 // ChatGPT shows Dot replies inline in the main chat, so they bridge as plain
 // replies. Messages bridged into a Matrix thread before that keep their thread
 // so later parts stay with the rest of the message.

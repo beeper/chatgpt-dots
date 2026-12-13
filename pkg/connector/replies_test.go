@@ -12,7 +12,6 @@ import (
 
 	"github.com/beeper/chatgpt-dots/pkg/chatgpt"
 	"maunium.net/go/mautrix/bridgev2"
-	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/event"
 )
@@ -22,8 +21,8 @@ func TestIncomingQuotedReply(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"id":"reply","account_user_id":"dot","content":{"text":"An answer"},"reply_to":{"message_id":"original"},"reply_root_message_id":"root"}`), &message); err != nil {
 		t.Fatal(err)
 	}
-	client := &Client{connector: &Connector{bridge: &bridgev2.Bridge{Config: &bridgeconfig.BridgeConfig{CommandPrefix: "!dots"}}}}
-	converted, err := client.convertIncoming(context.Background(), &RoomState{DotMember: "dot"}, nil, nil, message, nil)
+	client, portal, _ := interactionClient(t, nil)
+	converted, err := client.convertIncoming(context.Background(), client.meta.Rooms["room"], portal, nil, message, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

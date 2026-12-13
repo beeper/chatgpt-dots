@@ -311,6 +311,12 @@ func (c *Client) convertIncoming(ctx context.Context, state *RoomState, portal *
 	}
 	result := &bridgev2.ConvertedMessage{}
 	nativeReply(m, result, existing)
+	if existing == nil && result.ReplyTo != nil {
+		var err error
+		if result.ThreadRoot, err = c.replyTargetThread(ctx, state, result.ReplyTo.MessageID); err != nil {
+			return nil, err
+		}
+	}
 	if existing == nil && m.Sender == state.DotMember && result.ReplyTo != nil {
 		result.ReplyTo.MessageID = c.answeredPickerReplyTarget(ctx, state, result.ReplyTo.MessageID)
 	}
