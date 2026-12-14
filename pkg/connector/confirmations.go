@@ -277,13 +277,9 @@ func (c *Client) answerConfirmation(parent context.Context, portal *bridgev2.Por
 	c.mu.RLock()
 	api, run := c.api, c.runContext
 	room := c.meta.Rooms[string(portal.ID)]
-	historyPending := room != nil && c.forwardBackfillEnabled() && room.HistoryForward && !room.HistoryDone
 	c.mu.RUnlock()
 	if api == nil || run == nil || run.Err() != nil || !c.IsLoggedIn() || room == nil || c.login.Client != c {
 		return "", false, errors.New("Reconnect this Dot before answering its confirmation")
-	}
-	if historyPending {
-		return "", false, errors.New("Still syncing your Dot chat history, try again in a minute")
 	}
 	ctx, cancel := context.WithTimeout(parent, 45*time.Second)
 	defer cancel()

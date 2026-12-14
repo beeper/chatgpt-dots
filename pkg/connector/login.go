@@ -48,22 +48,17 @@ type PendingSend struct {
 	Attempted   time.Time  `json:"attempted,omitzero"`
 }
 type RoomState struct {
-	Avatar            *bridgev2.Avatar      `json:"-"`
-	Profile           chatgpt.Profile       `json:"profile"`
-	DotMember         string                `json:"dot_member"`
-	HumanMember       string                `json:"human_member"`
-	HumanName         string                `json:"human_name,omitempty"`
-	HumanRead         time.Time             `json:"human_read"`
-	Linked            time.Time             `json:"linked"`
-	Baseline          string                `json:"baseline"`
-	Cursor            string                `json:"cursor"`
-	Overlap           []string              `json:"overlap"`
-	Media             map[string]MediaRetry `json:"media,omitempty"`
-	HistoryForward    bool                  `json:"history_forward,omitempty"`
-	HistoryDone       bool                  `json:"history_done,omitempty"`
-	HistoryScanBefore string                `json:"history_scan_before,omitempty"`
-	HistoryOldestID   string                `json:"history_oldest_id,omitempty"`
-	HistoryCursor     string                `json:"history_cursor,omitempty"`
+	Avatar      *bridgev2.Avatar      `json:"-"`
+	Profile     chatgpt.Profile       `json:"profile"`
+	DotMember   string                `json:"dot_member"`
+	HumanMember string                `json:"human_member"`
+	HumanName   string                `json:"human_name,omitempty"`
+	HumanRead   time.Time             `json:"human_read"`
+	Linked      time.Time             `json:"linked"`
+	Baseline    string                `json:"baseline"`
+	Cursor      string                `json:"cursor"`
+	Overlap     []string              `json:"overlap"`
+	Media       map[string]MediaRetry `json:"media,omitempty"`
 
 	avatarFailed time.Time
 }
@@ -75,19 +70,19 @@ type MediaRetry struct {
 	Delay    time.Duration `json:"delay"`
 }
 type MessageMetadata struct {
-	Attachment    *incomingAttachment        `json:"attachment,omitempty"`
-	Media         *event.MessageEventContent `json:"media,omitempty"`
-	Caption       bool                       `json:"caption,omitempty"`
+	Attachment        *incomingAttachment        `json:"attachment,omitempty"`
+	Media             *event.MessageEventContent `json:"media,omitempty"`
+	Caption           bool                       `json:"caption,omitempty"`
 	Updated           time.Time                  `json:"updated,omitempty"`
 	Confirmation      string                     `json:"confirmation,omitempty"`
 	ElicitationStatus string                     `json:"elicitation_status,omitempty"`
 	PollOptions       []string                   `json:"poll_options,omitempty"`
-	OptionPicker  string                     `json:"option_picker,omitempty"`
-	Answered      bool                       `json:"answered,omitempty"`
-	OutgoingMedia bool                       `json:"outgoing_media,omitempty"`
-	TextAnchor    bool                       `json:"text_anchor,omitempty"`
-	Revision      string                     `json:"revision"`
-	Thread        *chatgpt.ThreadStatus      `json:"thread,omitempty"`
+	OptionPicker      string                     `json:"option_picker,omitempty"`
+	Answered          bool                       `json:"answered,omitempty"`
+	OutgoingMedia     bool                       `json:"outgoing_media,omitempty"`
+	TextAnchor        bool                       `json:"text_anchor,omitempty"`
+	Revision          string                     `json:"revision"`
+	Thread            *chatgpt.ThreadStatus      `json:"thread,omitempty"`
 }
 type Login struct {
 	connector *Connector

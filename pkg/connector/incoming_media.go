@@ -505,7 +505,15 @@ func incomingFile(ctx context.Context, api *chatgpt.Client, state *RoomState, po
 	if errors.Is(err, mautrix.MTooLarge) || (errors.As(err, &httpErr) && httpErr.IsStatus(http.StatusRequestEntityTooLarge)) {
 		return nil, &chatgpt.AttachmentUnavailableError{Reason: "file exceeds the Matrix media limit"}
 	} else if err != nil {
-		return nil, &chatgpt.AttachmentStorageError{Reason: "Matrix attachment upload failed"}
+		status := 0
+		if errors.As(err, &httpErr) {
+			if httpErr.Response != nil {
+				status = httpErr.Response.StatusCode
+			} else if httpErr.RespError != nil {
+				status = httpErr.RespError.StatusCode
+			}
+		}
+		return nil, &chatgpt.AttachmentStorageError{Status: status, Reason: "Matrix attachment upload failed"}
 	}
 	return content, nil
 }

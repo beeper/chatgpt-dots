@@ -37,36 +37,35 @@ const (
 )
 
 type Client struct {
-	connector      *Connector
-	login          *bridgev2.UserLogin
-	meta           *LoginMetadata
-	lifecycle      sync.Mutex
-	sendMu         sync.Mutex
-	stateMu        sync.Mutex
-	mu             sync.RWMutex
-	api            *chatgpt.Client
-	runContext     context.Context
-	cancel         context.CancelFunc
-	done           chan struct{}
-	loggedOut      atomic.Bool
-	proxy          atomic.Pointer[proxyTransport]
-	threadMessages map[string]*threadMessage
-	signalWake     chan struct{}
-	rescan         atomic.Bool
-	recheck        atomic.Bool
-	refreshMu      sync.Mutex
-	refresh        map[string]map[string]bool
-	receipts       map[string]*receiptState
-	delivered      map[string][32]byte
-	deliveredOrder []string
-	selfAvatarFail string
-	profileStale   atomic.Bool
-	selfAvatarTime time.Time
-	failures       map[string]int
-	rescanAfter    map[string]string
-	unrecognized   map[string]bool
+	connector          *Connector
+	login              *bridgev2.UserLogin
+	meta               *LoginMetadata
+	lifecycle          sync.Mutex
+	sendMu             sync.Mutex
+	stateMu            sync.Mutex
+	mu                 sync.RWMutex
+	api                *chatgpt.Client
+	runContext         context.Context
+	cancel             context.CancelFunc
+	done               chan struct{}
+	loggedOut          atomic.Bool
+	proxy              atomic.Pointer[proxyTransport]
+	threadMessages     map[string]*threadMessage
+	signalWake         chan struct{}
+	rescan             atomic.Bool
+	recheck            atomic.Bool
+	refreshMu          sync.Mutex
+	refresh            map[string]map[string]bool
+	receipts           map[string]*receiptState
+	delivered          map[string][32]byte
+	deliveredOrder     []string
+	selfAvatarFail     string
+	profileStale       atomic.Bool
+	selfAvatarTime     time.Time
+	failures           map[string]int
+	rescanAfter        map[string]string
+	unrecognized       map[string]bool
 	historyMu          sync.Mutex
-	historyCache       map[string]*roomHistoryCache
 	pickerAnswers      map[string]map[string]int
 	messageCache       map[string]map[string]chatgpt.Message
 	backfillMediaFails map[string]int
@@ -230,7 +229,6 @@ func (c *Client) run(ctx context.Context) {
 	c.failures = make(map[string]int)
 	c.rescanAfter = make(map[string]string)
 	c.historyMu.Lock()
-	c.historyCache = nil
 	c.pickerAnswers = nil
 	c.messageCache = nil
 	c.backfillMediaFails = nil
@@ -285,6 +283,9 @@ func (c *Client) connectDot(ctx context.Context, api *chatgpt.Client, proxy *pro
 		if err == nil {
 			return true
 		}
+		c.mu.Lock()
+		c.api = nil
+		c.mu.Unlock()
 		next := delay
 		if errors.Is(err, errDotMissing) && recheck {
 			err = fmt.Errorf("%w: %w", errDotUnavailable, err)
@@ -309,10 +310,16 @@ func (c *Client) connectDot(ctx context.Context, api *chatgpt.Client, proxy *pro
 }
 func (c *Client) serve(ctx context.Context, api *chatgpt.Client, proxy *proxyTransport) bool {
 	c.mu.Lock()
-	c.api = api
-	c.connectedAt = time.Now()
+	if c.api == nil {
+		c.api = api
+		c.connectedAt = time.Now()
+	}
 	c.mu.Unlock()
-	c.ensureExistingRoomBackfill(ctx)
+	defer func() {
+		c.mu.Lock()
+		c.api = nil
+		c.mu.Unlock()
+	}()
 	streamCtx, stopStream := context.WithCancel(ctx)
 	streamDone := make(chan struct{})
 	go func() {
@@ -325,24 +332,11 @@ func (c *Client) serve(ctx context.Context, api *chatgpt.Client, proxy *proxyTra
 	pollNow := true
 	for ctx.Err() == nil {
 		var err error
-		var historyPace time.Duration
-		historyPending := c.hasPendingForwardHistory()
-		if historyPending {
-			if c.login.BridgeState.GetPrevUnsent().StateEvent != status.StateConnected {
-				c.sendState(status.BridgeState{StateEvent: status.StateConnected})
-			}
-			historyPace, err = c.advanceForwardHistory(ctx, api)
-			historyPending = c.hasPendingForwardHistory()
-			if !historyPending && err == nil {
-				pollNow = true
-			}
-		} else if pollNow || c.mediaRetryDue() || !time.Now().Before(c.uncertainSendDeadline()) {
+		if pollNow || c.mediaRetryDue() || !time.Now().Before(c.uncertainSendDeadline()) {
 			pollNow = false
 			err = c.poll(ctx, api)
 		}
-		if !historyPending {
-			err = errors.Join(err, c.refreshThreads(ctx, api))
-		}
+		err = errors.Join(err, c.refreshThreads(ctx, api))
 		if !time.Now().Before(nextAvatarRefresh) {
 			nextAvatarRefresh = time.Now().Add(avatarRefreshInterval)
 			if profileErr := c.verify(ctx, api); errors.Is(profileErr, errDotUnavailable) || errors.Is(profileErr, errDotMissing) {
@@ -370,11 +364,6 @@ func (c *Client) serve(ctx context.Context, api *chatgpt.Client, proxy *proxyTra
 			}
 		}
 		wake := c.nextWake(nextAvatarRefresh)
-		if err == nil && historyPending {
-			wake = time.Now().Add(historyPace)
-		} else if err == nil && pollNow {
-			wake = time.Now()
-		}
 		if err != nil && !onlyMediaRetries(err) {
 			if ctx.Err() != nil {
 				return false
@@ -523,25 +512,14 @@ func (c *Client) verify(ctx context.Context, api *chatgpt.Client) error {
 		if err != nil {
 			return err
 		}
+		c.mu.Lock()
+		if c.api == nil {
+			c.api = api
+			c.connectedAt = time.Now()
+		}
+		c.mu.Unlock()
 		info := c.chatInfo(state)
-		c.mu.RLock()
-		historyForward := state.HistoryForward
-		historyDone := state.HistoryDone
-		hasAPI := c.api != nil
-		c.mu.RUnlock()
 		if portal.MXID == "" {
-			if c.forwardBackfillEnabled() && !historyDone {
-				c.mu.Lock()
-				if !state.HistoryForward && !state.HistoryDone {
-					state.HistoryForward = true
-					err = c.login.Save(ctx)
-				}
-				c.mu.Unlock()
-				if err != nil {
-					return err
-				}
-				continue
-			}
 			if err = portal.CreateMatrixRoom(ctx, c.login, info); err != nil {
 				return err
 			}
@@ -550,7 +528,7 @@ func (c *Client) verify(ctx context.Context, api *chatgpt.Client) error {
 			c.requestSync(true)
 		} else {
 			info.Members = nil
-			if hasAPI && c.backfillEnabled() && !(c.forwardBackfillEnabled() && historyForward && !historyDone) {
+			if c.backfillEnabled() {
 				portal.UpdateInfo(ctx, info, c.login, nil, time.Time{})
 				c.resumeInterruptedBackfill(ctx, portal.PortalKey)
 				c.connector.bridge.WakeupBackfillQueue()
@@ -1363,13 +1341,11 @@ func (c *Client) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMe
 	state := c.meta.Rooms[string(msg.Portal.ID)]
 	prior, hadPrior := c.meta.Pending[requestID]
 	var searchFrom string
-	var historyPending bool
 	if state != nil {
 		searchFrom = state.Cursor
 		if len(state.Overlap) > 0 {
 			searchFrom = state.Overlap[0]
 		}
-		historyPending = c.forwardBackfillEnabled() && state.HistoryForward && !state.HistoryDone
 	}
 	c.mu.RUnlock()
 	certain := !hadPrior || prior.KnownUnsent
@@ -1385,13 +1361,6 @@ func (c *Client) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMe
 	defer stop()
 	if state == nil || msg.Portal.Receiver != c.login.ID {
 		return nil, relinkStatus(errors.New("refusing unverified Dot room"), certain)
-	}
-	if historyPending {
-		return nil, bridgev2.WrapErrorInStatus(errors.New("syncing Dot chat history")).
-			WithMessage("still syncing your Dot chat history, try again in a minute").
-			WithStatus(event.MessageStatusRetriable).
-			WithIsCertain(certain).
-			WithSendNotice(true)
 	}
 	room, err := api.Verify(ctx, state.Profile)
 	if err != nil {

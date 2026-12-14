@@ -29,11 +29,9 @@ bridge:
     portal_event_buffer: 0
 backfill:
     enabled: true
-    max_initial_messages: 1
+    max_initial_messages: 32
     max_catchup_messages: 32
     unread_hours_threshold: 720
-    threads:
-        max_initial_messages: 50
     queue:
         enabled: true
         manual: true

@@ -12,41 +12,20 @@ import (
 	"time"
 
 	"github.com/beeper/chatgpt-dots/pkg/chatgpt"
-	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
-	"maunium.net/go/mautrix/bridgev2/simplevent"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
 
 const (
-	historyPageLimit       = 32
-	maxCachedHistoryPages  = 256
-	maxCachedMessages      = 2048
-	historyDiscoveryChunk  = 16
-	historyDiscoveryDelay  = 150 * time.Millisecond
-	historyCachedBatchWait = 200 * time.Millisecond
-	historyRemoteBatchWait = time.Second
-	maxEmptyBackwardPages  = 10
-	backfillConcurrency    = 4
-	minBackfillAPIWait     = 10 * time.Second
+	historyPageLimit      = 32
+	maxCachedMessages     = 2048
+	maxEmptyBackwardPages = 10
+	backfillConcurrency   = 4
+	minBackfillAPIWait    = 10 * time.Second
 )
-
-type roomHistoryCache struct {
-	lastBefore string
-	nextAfter  string
-	pages      [][]chatgpt.Message
-}
-
-type forwardHistoryStep struct {
-	mu        sync.Mutex
-	called    bool
-	usedCache bool
-	completed bool
-	err       error
-}
 
 type backfilledTaskItem struct {
 	id         networkid.MessageID
@@ -68,59 +47,6 @@ var _ bridgev2.BackfillingNetworkAPI = (*Client)(nil)
 
 func (c *Client) backfillEnabled() bool {
 	return c.connector != nil && c.connector.bridge != nil && c.connector.bridge.Config.Backfill.Enabled
-}
-
-func (c *Client) forwardBackfillEnabled() bool {
-	if !c.backfillEnabled() {
-		return false
-	}
-	cfg := c.connector.bridge.Config.Backfill
-	return cfg.MaxInitialMessages > 0 && cfg.MaxCatchupMessages > 0
-}
-
-func (c *Client) hasPendingForwardHistory() bool {
-	if !c.forwardBackfillEnabled() {
-		return false
-	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	for _, state := range c.meta.Rooms {
-		if state.HistoryForward && !state.HistoryDone {
-			return true
-		}
-	}
-	return false
-}
-
-func (c *Client) ensureExistingRoomBackfill(ctx context.Context) {
-	if !c.backfillEnabled() {
-		return
-	}
-	forwardEnabled := c.forwardBackfillEnabled()
-	c.mu.RLock()
-	rooms := make([]*RoomState, 0, len(c.meta.Rooms))
-	for _, state := range c.meta.Rooms {
-		if !(forwardEnabled && state.HistoryForward && !state.HistoryDone) {
-			rooms = append(rooms, state)
-		}
-	}
-	c.mu.RUnlock()
-	woke := false
-	for _, state := range rooms {
-		portal, err := c.connector.bridge.GetExistingPortalByKey(ctx, c.key(state))
-		if err != nil || portal == nil || portal.MXID == "" {
-			continue
-		}
-		if err = c.connector.bridge.DB.BackfillTask.EnsureExists(ctx, portal.PortalKey, c.login.ID); err != nil {
-			c.login.Log.Warn().Err(err).Object("portal_key", portal.PortalKey).Msg("Could not ensure backfill task for existing Dot room")
-			continue
-		}
-		c.resumeInterruptedBackfill(ctx, portal.PortalKey)
-		woke = true
-	}
-	if woke {
-		c.connector.bridge.WakeupBackfillQueue()
-	}
 }
 
 func (c *Client) resumeInterruptedBackfill(ctx context.Context, key networkid.PortalKey) {
@@ -163,404 +89,12 @@ func (c *Client) waitForBackfillAPI(ctx context.Context) {
 	}
 }
 
-func (c *Client) advanceForwardHistory(ctx context.Context, api *chatgpt.Client) (time.Duration, error) {
-	if !c.forwardBackfillEnabled() {
-		return 0, nil
-	}
-	c.mu.RLock()
-	rooms := make([]*RoomState, 0, len(c.meta.Rooms))
-	for _, state := range c.meta.Rooms {
-		if state.HistoryForward && !state.HistoryDone {
-			rooms = append(rooms, state)
-		}
-	}
-	c.mu.RUnlock()
-	for _, state := range rooms {
-		c.mu.RLock()
-		oldestID := state.HistoryOldestID
-		c.mu.RUnlock()
-		if oldestID == "" {
-			done, err := c.discoverHistoryChunk(ctx, api, state)
-			if err != nil {
-				return 0, err
-			}
-			if !done {
-				return historyDiscoveryDelay, nil
-			}
-			c.mu.RLock()
-			historyDone := state.HistoryDone
-			c.mu.RUnlock()
-			if historyDone {
-				continue
-			}
-		}
-		portal, err := c.connector.bridge.GetPortalByKey(ctx, c.key(state))
-		if err != nil {
-			return 0, err
-		}
-		if portal.MXID == "" {
-			if err = portal.CreateMatrixRoom(ctx, c.login, c.chatInfo(state)); err != nil {
-				return 0, err
-			}
-			return historyCachedBatchWait, nil
-		}
-		usedCache, err := c.runForwardHistoryBatch(ctx, state)
-		if err != nil {
-			return 0, err
-		}
-		if usedCache {
-			return historyCachedBatchWait, nil
-		}
-		return historyRemoteBatchWait, nil
-	}
-	return 0, nil
-}
-
-func (c *Client) discoverHistoryChunk(ctx context.Context, api *chatgpt.Client, state *RoomState) (bool, error) {
-	room := state.Profile.Room
-	c.mu.RLock()
-	before := state.HistoryScanBefore
-	c.mu.RUnlock()
-	chunkStart := before
-	seen := make(map[string]bool)
-	var chunkPages [][]chatgpt.Message
-	advanced := false
-	saveBefore := func(cursor string) error {
-		c.mu.Lock()
-		old := state.HistoryScanBefore
-		state.HistoryScanBefore = cursor
-		err := c.login.Save(ctx)
-		if err != nil {
-			state.HistoryScanBefore = old
-		}
-		c.mu.Unlock()
-		return err
-	}
-	commitChunk := func(endBefore string) {
-		if len(chunkPages) > 0 {
-			c.appendHistoryPages(room, chunkStart, chunkPages, endBefore)
-		}
-	}
-	for i := 0; i < historyDiscoveryChunk; i++ {
-		if seen[before] {
-			return false, errors.New("provider backward pagination repeated during history discovery")
-		}
-		seen[before] = true
-		page, err := api.MessagesBefore(ctx, room, before, historyPageLimit)
-		if err != nil {
-			if advanced && saveBefore(before) == nil {
-				commitChunk(before)
-			}
-			return false, err
-		}
-		sort.SliceStable(page.Items, func(a, b int) bool { return page.Items[a].Created.Before(page.Items[b].Created) })
-		c.recordPickerAnswers(room, state, page.Items)
-		if len(page.Items) > 0 {
-			c.rememberMessages(room, page.Items)
-			chunkPages = append(chunkPages, slices.Clone(page.Items))
-		}
-		reachedStart := len(page.Items) < historyPageLimit && page.Prev == ""
-		if reachedStart {
-			oldestSeen := before
-			if id, ok := oldestValidItemID(page.Items); ok {
-				oldestSeen = id
-			}
-			oldestID, err := c.findOldestBridgeableID(ctx, api, state, chunkPages, oldestSeen)
-			if err != nil {
-				return false, err
-			}
-			if oldestID == "" {
-				portal, err := c.connector.bridge.GetPortalByKey(ctx, c.key(state))
-				if err != nil {
-					return false, err
-				}
-				if portal.MXID == "" {
-					if err = portal.CreateMatrixRoom(ctx, c.login, c.chatInfo(state)); err != nil {
-						return false, err
-					}
-				}
-				c.mu.Lock()
-				oldScan := state.HistoryScanBefore
-				oldDone := state.HistoryDone
-				oldSynced := c.meta.ConfirmationsSynced
-				oldVersion := c.meta.ConfirmationVersion
-				oldRescan := c.meta.Rescan
-				state.HistoryScanBefore = ""
-				state.HistoryDone = true
-				c.meta.ConfirmationsSynced = true
-				c.meta.ConfirmationVersion = confirmationRenderingVersion
-				c.meta.Rescan = false
-				err = c.login.Save(ctx)
-				if err != nil {
-					state.HistoryScanBefore = oldScan
-					state.HistoryDone = oldDone
-					c.meta.ConfirmationsSynced = oldSynced
-					c.meta.ConfirmationVersion = oldVersion
-					c.meta.Rescan = oldRescan
-				}
-				c.mu.Unlock()
-				if err != nil {
-					return false, err
-				}
-				c.clearHistoryCache(room)
-				return true, nil
-			}
-			c.mu.Lock()
-			oldOldest := state.HistoryOldestID
-			oldScan := state.HistoryScanBefore
-			state.HistoryOldestID = oldestID
-			state.HistoryScanBefore = ""
-			err = c.login.Save(ctx)
-			if err != nil {
-				state.HistoryOldestID = oldOldest
-				state.HistoryScanBefore = oldScan
-			}
-			c.mu.Unlock()
-			if err != nil {
-				return false, err
-			}
-			commitChunk(oldestSeen)
-			return true, nil
-		}
-		nextBefore, ok := backwardPageCursor(page)
-		if !ok || nextBefore == before {
-			if advanced && saveBefore(before) == nil {
-				commitChunk(before)
-			}
-			return false, errors.New("provider backward pagination did not advance during history discovery")
-		}
-		before = nextBefore
-		advanced = true
-		if i+1 < historyDiscoveryChunk && !wait(ctx, historyDiscoveryDelay) {
-			if advanced && saveBefore(before) == nil {
-				commitChunk(before)
-			}
-			return false, ctx.Err()
-		}
-	}
-	if err := saveBefore(before); err != nil {
-		return false, err
-	}
-	commitChunk(before)
-	return false, nil
-}
-
-func (c *Client) findOldestBridgeableID(ctx context.Context, api *chatgpt.Client, state *RoomState, pendingPages [][]chatgpt.Message, oldestSeen string) (string, error) {
-	for i := len(pendingPages) - 1; i >= 0; i-- {
-		for _, m := range pendingPages[i] {
-			if isBridgeableHistoryMessage(state, m) {
-				return m.ID, nil
-			}
-		}
-	}
-	room := state.Profile.Room
-	c.historyMu.Lock()
-	var pages [][]chatgpt.Message
-	if cache := c.historyCache[room]; cache != nil {
-		pages = slices.Clone(cache.pages)
-	}
-	c.historyMu.Unlock()
-	for i := len(pages) - 1; i >= 0; i-- {
-		for _, m := range pages[i] {
-			if isBridgeableHistoryMessage(state, m) {
-				return m.ID, nil
-			}
-		}
-	}
-	if oldestSeen != "" {
-		m, err := api.Message(ctx, room, oldestSeen)
-		if err != nil && !isNotFoundError(err) {
-			return "", err
-		}
-		if err == nil && m != nil && isBridgeableHistoryMessage(state, *m) {
-			return m.ID, nil
-		}
-	}
-	after := oldestSeen
-	seen := make(map[string]bool)
-	for after != "" {
-		if seen[after] {
-			return "", errors.New("provider forward pagination repeated while finding oldest message")
-		}
-		seen[after] = true
-		page, err := api.Messages(ctx, room, after)
-		if err != nil {
-			return "", err
-		}
-		sort.SliceStable(page.Items, func(a, b int) bool { return page.Items[a].Created.Before(page.Items[b].Created) })
-		for _, m := range page.Items {
-			if isBridgeableHistoryMessage(state, m) {
-				return m.ID, nil
-			}
-		}
-		if page.Next != "" {
-			after = page.Next
-			continue
-		}
-		if len(page.Items) < historyPageLimit {
-			return "", nil
-		}
-		next, ok := newestValidItemID(page.Items)
-		if !ok || next == after {
-			return "", errors.New("provider forward pagination did not advance while finding oldest message")
-		}
-		after = next
-	}
-	return "", nil
-}
-
-func isBridgeableHistoryMessage(state *RoomState, m chatgpt.Message) bool {
-	if m.ID == "" || m.Created.IsZero() || m.Deleted != nil {
-		return false
-	}
-	if m.Sender != state.DotMember && m.Sender != state.HumanMember {
-		return false
-	}
-	return m.Content.Text != "" || m.Content.Elicitation != nil || len(mappedAttachments(m, nil)) > 0
-}
-
-func isNotFoundError(err error) bool {
-	var httpErr *chatgpt.HTTPError
-	return errors.Is(err, chatgpt.ErrMessageNotFound) || errors.As(err, &httpErr) && httpErr.Status == http.StatusNotFound
-}
-
-func shouldAbortBackfillOnError(ctx context.Context, err error) bool {
-	if ctx.Err() != nil || isTransportError(err) {
-		return true
-	}
-	var renewalErr *chatgpt.RenewalError
-	if errors.As(err, &renewalErr) {
-		return true
-	}
-	var httpErr *chatgpt.HTTPError
-	if errors.As(err, &httpErr) {
-		return httpErr.Status == http.StatusUnauthorized ||
-			(httpErr.Status == http.StatusPaymentRequired && httpErr.Code == "deactivated_workspace") ||
-			httpErr.Status == http.StatusTooManyRequests ||
-			httpErr.Status >= 500 ||
-			httpErr.Challenge
-	}
-	return false
-}
-
-func oldestValidItemID(items []chatgpt.Message) (string, bool) {
-	for _, m := range items {
-		if m.ID != "" && !m.Created.IsZero() {
-			return m.ID, true
-		}
-	}
-	return "", false
-}
-
-func newestValidItemID(items []chatgpt.Message) (string, bool) {
-	for i := len(items) - 1; i >= 0; i-- {
-		if items[i].ID != "" && !items[i].Created.IsZero() {
-			return items[i].ID, true
-		}
-	}
-	return "", false
-}
-
-func backwardPageCursor(page *chatgpt.Page) (string, bool) {
-	if page.Prev != "" {
-		return page.Prev, true
-	}
-	return oldestValidItemID(page.Items)
-}
-
-func forwardPageAdvance(items []chatgpt.Message, pageNext string) (string, time.Time, bool) {
-	var lastTS time.Time
-	lastID := ""
-	for i := len(items) - 1; i >= 0; i-- {
-		if items[i].ID != "" && !items[i].Created.IsZero() {
-			lastID = items[i].ID
-			lastTS = items[i].Created
-			break
-		}
-	}
-	if pageNext != "" {
-		return pageNext, lastTS, true
-	}
-	if lastID != "" {
-		return lastID, lastTS, true
-	}
-	return "", lastTS, false
-}
-
-func (c *Client) runForwardHistoryBatch(ctx context.Context, state *RoomState) (bool, error) {
-	step := &forwardHistoryStep{}
-	done := make(chan struct{})
-	var closeDone sync.Once
-	evt := &simplevent.ChatResync{
-		EventMeta: simplevent.EventMeta{
-			Type:      bridgev2.RemoteEventChatResync,
-			PortalKey: c.key(state),
-			Sender:    bridgev2.EventSender{Sender: c.dotID(state)},
-			MutateContextFunc: func(base context.Context) context.Context {
-				return zerolog.Ctx(base).WithContext(ctx)
-			},
-			PostHandleFunc: func(context.Context, *bridgev2.Portal) {
-				closeDone.Do(func() { close(done) })
-			},
-		},
-		CheckNeedsBackfillFunc: func(context.Context, *database.Message) (bool, error) {
-			return true, nil
-		},
-		BundledBackfillData: step,
-	}
-	result := c.login.QueueRemoteEvent(evt)
-	if !result.Success || result.Ignored {
-		step.mu.Lock()
-		stepErr := step.err
-		step.mu.Unlock()
-		if stepErr != nil {
-			return false, stepErr
-		}
-		if result.Error != nil {
-			return false, result.Error
-		}
-		if result.Ignored {
-			return false, nil
-		}
-		return false, errors.New("could not queue forward history batch")
-	}
-	select {
-	case <-done:
-	case <-ctx.Done():
-		return false, ctx.Err()
-	}
-	step.mu.Lock()
-	called, usedCache, completed, stepErr := step.called, step.usedCache, step.completed, step.err
-	step.mu.Unlock()
-	if stepErr != nil {
-		return false, stepErr
-	}
-	if !called {
-		return false, nil
-	}
-	if !completed {
-		return false, errors.New("forward history batch did not complete")
-	}
-	return usedCache, nil
-}
-
 func (c *Client) FetchMessages(ctx context.Context, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
-	step, _ := params.BundledData.(*forwardHistoryStep)
-	if step != nil {
-		step.mu.Lock()
-		step.called = true
-		step.mu.Unlock()
-	}
-	recordErr := func(err error) (*bridgev2.FetchMessagesResponse, error) {
-		if step != nil && err != nil {
-			step.mu.Lock()
-			step.err = err
-			step.mu.Unlock()
-		}
-		return nil, err
-	}
 	if params.Portal == nil || params.Portal.Receiver != c.login.ID || params.ThreadRoot != "" {
-		return recordErr(errors.New("backfill request does not match this Dot conversation"))
+		return nil, errors.New("backfill request does not match this Dot conversation")
+	}
+	if params.Forward && params.AnchorMessage != nil {
+		return nil, nil
 	}
 	c.mu.RLock()
 	api := c.api
@@ -575,8 +109,8 @@ func (c *Client) FetchMessages(ctx context.Context, params bridgev2.FetchMessage
 		state = c.meta.Rooms[string(params.Portal.ID)]
 		c.mu.RUnlock()
 	}
-	if api == nil || runCtx == nil || runCtx.Err() != nil || !c.IsLoggedIn() || state == nil || c.login.Client != c {
-		return recordErr(errors.New("ChatGPT connection is not ready for backfill"))
+	if api == nil || runCtx == nil || runCtx.Err() != nil || !c.IsLoggedIn() || state == nil {
+		return nil, errors.New("ChatGPT connection is not ready for backfill")
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(runCtx, cancel)
@@ -584,287 +118,14 @@ func (c *Client) FetchMessages(ctx context.Context, params bridgev2.FetchMessage
 	if runCtx.Err() != nil {
 		cancel()
 	}
-	if params.Forward {
-		resp, err := c.fetchForwardMessages(ctx, api, state, params, step)
-		if err != nil {
-			return recordErr(err)
-		}
-		return resp, nil
-	}
-	return c.fetchBackwardMessages(ctx, api, state, params)
+	return c.fetchHistoryPage(ctx, api, state, params)
 }
 
-func (c *Client) resetHistoryDiscovery(state *RoomState) error {
-	ctx, cancel := context.WithTimeout(c.connector.bridge.BackgroundCtx, 30*time.Second)
-	defer cancel()
-	c.mu.Lock()
-	oldOldest := state.HistoryOldestID
-	oldScan := state.HistoryScanBefore
-	state.HistoryOldestID = ""
-	state.HistoryScanBefore = ""
-	err := c.login.Save(ctx)
-	if err != nil {
-		state.HistoryOldestID = oldOldest
-		state.HistoryScanBefore = oldScan
-	}
-	c.mu.Unlock()
-	if err == nil {
-		c.clearHistoryCache(state.Profile.Room)
-	}
-	return err
-}
-
-func (c *Client) fetchForwardMessages(ctx context.Context, api *chatgpt.Client, state *RoomState, params bridgev2.FetchMessagesParams, step *forwardHistoryStep) (*bridgev2.FetchMessagesResponse, error) {
-	markCompleted := func() {
-		if step != nil {
-			step.mu.Lock()
-			step.completed = true
-			step.mu.Unlock()
-		}
-	}
-	setUsedCache := func(used bool) {
-		if step != nil {
-			step.mu.Lock()
-			step.usedCache = used
-			step.mu.Unlock()
-		}
-	}
-	setStepErr := func(err error) {
-		if step != nil && err != nil {
-			step.mu.Lock()
-			step.err = err
-			step.mu.Unlock()
-		}
-	}
+func (c *Client) fetchHistoryPage(ctx context.Context, api *chatgpt.Client, state *RoomState, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
 	c.mu.RLock()
-	historyForward := state.HistoryForward
-	historyDone := state.HistoryDone
-	oldestID := state.HistoryOldestID
-	historyCursor := state.HistoryCursor
-	linked := state.Linked
-	c.mu.RUnlock()
-	if !c.forwardBackfillEnabled() || !historyForward || historyDone {
-		markCompleted()
-		return nil, nil
-	}
-	room := state.Profile.Room
-	if historyCursor == "" {
-		if oldestID == "" {
-			return &bridgev2.FetchMessagesResponse{
-				Forward:                 true,
-				MarkRead:                true,
-				UpdateBackfillTask:      true,
-				HasMore:                 false,
-				AggressiveDeduplication: true,
-				CompleteCallback:        markCompleted,
-			}, nil
-		}
-		m, usedCache, err := c.loadOldestHistoryMessage(ctx, api, room, oldestID)
-		if err != nil {
-			if isNotFoundError(err) {
-				if resetErr := c.resetHistoryDiscovery(state); resetErr != nil {
-					return nil, resetErr
-				}
-				markCompleted()
-				return nil, nil
-			}
-			return nil, err
-		}
-		setUsedCache(usedCache)
-		batch, err := c.convertBackfillItems(ctx, api, state, params.Portal, []chatgpt.Message{*m}, true, nil)
-		if err != nil {
-			return nil, err
-		}
-		return &bridgev2.FetchMessagesResponse{
-			Messages:                batch.messages,
-			Forward:                 true,
-			MarkRead:                true,
-			UpdateBackfillTask:      true,
-			HasMore:                 false,
-			AggressiveDeduplication: true,
-			CompleteCallback: func() {
-				c.finishBackfillBatch(room, batch)
-				c.consumeCachedOldest(room, m.ID)
-				if err := c.saveForwardCursor(state, m.ID, m.Created, false); err != nil {
-					setStepErr(err)
-					return
-				}
-				markCompleted()
-			},
-		}, nil
-	}
-	items, usedCache := c.peekCachedForwardPage(room, historyCursor)
-	reachedEnd := false
-	pageNext := ""
-	if !usedCache {
-		page, err := api.Messages(ctx, room, historyCursor)
-		if err != nil {
-			return nil, err
-		}
-		sort.SliceStable(page.Items, func(a, b int) bool { return page.Items[a].Created.Before(page.Items[b].Created) })
-		items = page.Items
-		pageNext = page.Next
-		reachedEnd = (len(items) == 0 || len(items) < historyPageLimit) && pageNext == ""
-		c.recordPickerAnswers(room, state, items)
-		c.rememberMessages(room, items)
-	}
-	setUsedCache(usedCache)
-	if len(items) == 0 {
-		if !usedCache && pageNext != "" {
-			if pageNext == historyCursor {
-				return nil, errors.New("provider forward pagination did not advance")
-			}
-			return &bridgev2.FetchMessagesResponse{
-				Forward:                 true,
-				MarkRead:                true,
-				AggressiveDeduplication: true,
-				CompleteCallback: func() {
-					if err := c.saveForwardCursor(state, pageNext, linked, false); err != nil {
-						setStepErr(err)
-						return
-					}
-					markCompleted()
-				},
-			}, nil
-		}
-		lastTS := linked
-		if params.AnchorMessage != nil && !params.AnchorMessage.Timestamp.IsZero() {
-			lastTS = params.AnchorMessage.Timestamp
-		}
-		return &bridgev2.FetchMessagesResponse{
-			Forward:                 true,
-			MarkRead:                true,
-			UpdateBackfillTask:      params.AnchorMessage == nil,
-			HasMore:                 false,
-			AggressiveDeduplication: true,
-			CompleteCallback: func() {
-				if err := c.saveForwardCursor(state, historyCursor, lastTS, true); err != nil {
-					setStepErr(err)
-					return
-				}
-				c.clearHistoryCache(room)
-				markCompleted()
-			},
-		}, nil
-	}
-	if params.AnchorMessage == nil {
-		for idx, candidate := range items {
-			if !isBridgeableHistoryMessage(state, candidate) {
-				continue
-			}
-			batch, err := c.convertBackfillItems(ctx, api, state, params.Portal, []chatgpt.Message{candidate}, true, nil)
-			if err != nil {
-				return nil, err
-			}
-			if len(batch.messages) == 0 {
-				continue
-			}
-			isLast := idx == len(items)-1
-			done := reachedEnd && isLast
-			nextCursor := candidate.ID
-			if isLast && !usedCache && pageNext != "" {
-				nextCursor = pageNext
-			}
-			return &bridgev2.FetchMessagesResponse{
-				Messages:                batch.messages,
-				Forward:                 true,
-				MarkRead:                true,
-				UpdateBackfillTask:      true,
-				HasMore:                 false,
-				AggressiveDeduplication: true,
-				CompleteCallback: func() {
-					c.finishBackfillBatch(room, batch)
-					if usedCache {
-						c.consumeCachedForwardPrefix(room, idx, nextCursor)
-					}
-					if err := c.saveForwardCursor(state, nextCursor, candidate.Created, done); err != nil {
-						setStepErr(err)
-						return
-					}
-					if done {
-						c.clearHistoryCache(room)
-					}
-					markCompleted()
-				},
-			}, nil
-		}
-		nextCursor, lastTS, ok := forwardPageAdvance(items, pageNext)
-		if !reachedEnd && (!ok || nextCursor == historyCursor) {
-			return nil, errors.New("provider forward pagination did not advance")
-		}
-		if !ok {
-			nextCursor = historyCursor
-		}
-		if lastTS.IsZero() {
-			lastTS = linked
-		}
-		return &bridgev2.FetchMessagesResponse{
-			Forward:                 true,
-			MarkRead:                true,
-			UpdateBackfillTask:      reachedEnd,
-			HasMore:                 false,
-			AggressiveDeduplication: true,
-			CompleteCallback: func() {
-				if usedCache {
-					c.popCachedForwardPage(room, nextCursor)
-				}
-				if err := c.saveForwardCursor(state, nextCursor, lastTS, reachedEnd); err != nil {
-					setStepErr(err)
-					return
-				}
-				if reachedEnd {
-					c.clearHistoryCache(room)
-				}
-				markCompleted()
-			},
-		}, nil
-	}
-	nextCursor, lastTS, ok := forwardPageAdvance(items, pageNext)
-	if !reachedEnd && (!ok || nextCursor == historyCursor) {
-		return nil, errors.New("provider forward pagination did not advance")
-	}
-	if !ok {
-		nextCursor = historyCursor
-	}
-	if lastTS.IsZero() {
-		lastTS = linked
-	}
-	batch, err := c.convertBackfillItems(ctx, api, state, params.Portal, items, true, params.AnchorMessage)
-	if err != nil {
-		return nil, err
-	}
-	return &bridgev2.FetchMessagesResponse{
-		Messages:                batch.messages,
-		Forward:                 true,
-		MarkRead:                true,
-		AggressiveDeduplication: true,
-		CompleteCallback: func() {
-			c.finishBackfillBatch(room, batch)
-			if usedCache {
-				c.popCachedForwardPage(room, nextCursor)
-			}
-			if err := c.saveForwardCursor(state, nextCursor, lastTS, reachedEnd); err != nil {
-				setStepErr(err)
-				return
-			}
-			if reachedEnd {
-				c.clearHistoryCache(room)
-			}
-			markCompleted()
-		},
-	}, nil
-}
-
-func (c *Client) fetchBackwardMessages(ctx context.Context, api *chatgpt.Client, state *RoomState, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
-	c.mu.RLock()
-	historyForward := state.HistoryForward
-	historyDone := state.HistoryDone
 	baseline := state.Baseline
 	linked := state.Linked
 	c.mu.RUnlock()
-	if c.forwardBackfillEnabled() && historyForward && !historyDone {
-		return &bridgev2.FetchMessagesResponse{Forward: false, MarkRead: true, HasMore: false}, nil
-	}
 	room := state.Profile.Room
 	limit := params.Count
 	if limit <= 0 || limit > historyPageLimit {
@@ -884,6 +145,7 @@ func (c *Client) fetchBackwardMessages(ctx context.Context, api *chatgpt.Client,
 			includeBaseline = true
 		}
 	}
+	updateTask := params.Forward && params.AnchorMessage == nil
 	seen := make(map[string]bool)
 	for attempt := 0; attempt < maxEmptyBackwardPages; attempt++ {
 		if seen[before] {
@@ -909,6 +171,7 @@ func (c *Client) fetchBackwardMessages(ctx context.Context, api *chatgpt.Client,
 		if err != nil {
 			return nil, err
 		}
+		sort.SliceStable(page.Items, func(a, b int) bool { return page.Items[a].Created.Before(page.Items[b].Created) })
 		items := slices.Clone(page.Items)
 		if baselineMsg != nil {
 			duplicate := false
@@ -924,7 +187,13 @@ func (c *Client) fetchBackwardMessages(ctx context.Context, api *chatgpt.Client,
 		}
 		if len(items) == 0 && page.Prev == "" {
 			c.clearHistoryCache(room)
-			return &bridgev2.FetchMessagesResponse{Forward: false, MarkRead: true, HasMore: false, AggressiveDeduplication: true}, nil
+			return &bridgev2.FetchMessagesResponse{
+				Forward:                 params.Forward,
+				MarkRead:                true,
+				UpdateBackfillTask:      updateTask,
+				HasMore:                 false,
+				AggressiveDeduplication: true,
+			}, nil
 		}
 		sort.SliceStable(items, func(a, b int) bool { return items[a].Created.Before(items[b].Created) })
 		c.recordPickerAnswers(room, state, items)
@@ -947,17 +216,21 @@ func (c *Client) fetchBackwardMessages(ctx context.Context, api *chatgpt.Client,
 			}
 			items = filtered
 		}
-		batch, err := c.convertBackfillItems(ctx, api, state, params.Portal, items, false, params.AnchorMessage)
+		batch, err := c.convertBackfillItems(ctx, api, state, params.Portal, items, params.AnchorMessage)
 		if err != nil {
 			return nil, err
 		}
 		if len(batch.messages) > 0 || !hasMore {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			return &bridgev2.FetchMessagesResponse{
 				Messages:                batch.messages,
 				Cursor:                  networkid.PaginationCursor(nextBefore),
 				HasMore:                 hasMore,
-				Forward:                 false,
+				Forward:                 params.Forward,
 				MarkRead:                true,
+				UpdateBackfillTask:      updateTask,
 				AggressiveDeduplication: true,
 				CompleteCallback: func() {
 					c.finishBackfillBatch(room, batch)
@@ -972,13 +245,14 @@ func (c *Client) fetchBackwardMessages(ctx context.Context, api *chatgpt.Client,
 	return &bridgev2.FetchMessagesResponse{
 		Cursor:                  networkid.PaginationCursor(before),
 		HasMore:                 true,
-		Forward:                 false,
+		Forward:                 params.Forward,
 		MarkRead:                true,
+		UpdateBackfillTask:      updateTask,
 		AggressiveDeduplication: true,
 	}, nil
 }
 
-func (c *Client) convertBackfillItems(ctx context.Context, api *chatgpt.Client, state *RoomState, portal *bridgev2.Portal, items []chatgpt.Message, forward bool, anchor *database.Message) (*backfilledBatchMeta, error) {
+func (c *Client) convertBackfillItems(ctx context.Context, api *chatgpt.Client, state *RoomState, portal *bridgev2.Portal, items []chatgpt.Message, anchor *database.Message) (*backfilledBatchMeta, error) {
 	dotSender := bridgev2.EventSender{Sender: c.dotID(state)}
 	humanSender := bridgev2.EventSender{Sender: c.GetUserID(), SenderLogin: c.login.ID, IsFromMe: true}
 	dotIntent, dotOK := portal.GetIntentFor(ctx, dotSender, c.login, bridgev2.RemoteEventMessage)
@@ -1023,12 +297,14 @@ func (c *Client) convertBackfillItems(ctx context.Context, api *chatgpt.Client, 
 		var intent bridgev2.MatrixAPI
 		if raw.Sender == state.DotMember {
 			if !dotOK {
-				return nil, errors.New("could not resolve Dot Matrix intent for history backfill")
+				recordFirstErr(errors.New("could not resolve Dot Matrix intent for history backfill"))
+				break
 			}
 			sender, intent = dotSender, dotIntent
 		} else if raw.Sender == state.HumanMember {
 			if !humanOK {
-				return nil, errors.New("could not resolve user Matrix intent for history backfill")
+				recordFirstErr(errors.New("could not resolve user Matrix intent for history backfill"))
+				break
 			}
 			sender, intent = humanSender, humanIntent
 		} else {
@@ -1043,7 +319,7 @@ func (c *Client) convertBackfillItems(ctx context.Context, api *chatgpt.Client, 
 			case <-workCtx.Done():
 				return
 			}
-			msgs, tasks, unsettled, err := c.convertBackfillMessage(workCtx, api, state, portal, intent, sender, m, batchByID, forward, anchor, batchMaxMainTS)
+			msgs, tasks, unsettled, err := c.convertBackfillMessage(workCtx, api, state, portal, intent, sender, m, batchByID, anchor, batchMaxMainTS)
 			if err != nil {
 				recordFirstErr(err)
 				return
@@ -1054,6 +330,9 @@ func (c *Client) convertBackfillItems(ctx context.Context, api *chatgpt.Client, 
 	wg.Wait()
 	if firstErr != nil {
 		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	out := &backfilledBatchMeta{}
 	for _, res := range results {
@@ -1078,7 +357,6 @@ func (c *Client) convertBackfillMessage(
 	sender bridgev2.EventSender,
 	m chatgpt.Message,
 	batchByID map[string]chatgpt.Message,
-	forward bool,
 	anchor *database.Message,
 	batchMaxMainTS time.Time,
 ) ([]*bridgev2.BackfillMessage, []backfilledTaskItem, bool, error) {
@@ -1102,7 +380,7 @@ func (c *Client) convertBackfillMessage(
 			return nil, nil, false, err
 		}
 	}
-	ts := clampBackfillTimestamp(m.Created, forward, anchor)
+	ts := clampBackfillTimestamp(m.Created, anchor)
 	mainMsg := &bridgev2.BackfillMessage{
 		ConvertedMessage: converted,
 		Sender:           sender,
@@ -1110,21 +388,18 @@ func (c *Client) convertBackfillMessage(
 		Timestamp:        ts,
 		Reactions:        c.backfillReactions(state, m, ts),
 	}
-	taskMessages, taskRecords := c.buildBackfillTaskMessages(ctx, state, portal, m, loadedThreads, converted.ThreadRoot, ts, forward, anchor, batchMaxMainTS)
+	taskMessages, taskRecords := c.buildBackfillTaskMessages(ctx, state, portal, m, loadedThreads, converted.ThreadRoot, ts, anchor, batchMaxMainTS)
 	msgs := make([]*bridgev2.BackfillMessage, 0, 1+len(taskMessages))
 	msgs = append(msgs, mainMsg)
 	msgs = append(msgs, taskMessages...)
 	return msgs, taskRecords, unsettled, nil
 }
 
-func clampBackfillTimestamp(ts time.Time, forward bool, anchor *database.Message) time.Time {
+func clampBackfillTimestamp(ts time.Time, anchor *database.Message) time.Time {
 	if anchor == nil || anchor.Timestamp.IsZero() {
 		return ts
 	}
-	if forward && ts.Before(anchor.Timestamp) {
-		return anchor.Timestamp
-	}
-	if !forward && ts.After(anchor.Timestamp) {
+	if ts.After(anchor.Timestamp) {
 		return anchor.Timestamp.Add(-time.Millisecond)
 	}
 	return ts
@@ -1137,7 +412,8 @@ func (c *Client) normalizeBackfillPrompt(ctx context.Context, api *chatgpt.Clien
 	if e := m.Content.Elicitation; e != nil && (e.Status == "" || e.Status == "pending") {
 		observed, err := api.ReadElicitation(ctx, state.Profile.Room, m.ID)
 		if err != nil {
-			if shouldAbortBackfillOnError(ctx, err) {
+			var httpErr *chatgpt.HTTPError
+			if !errors.As(err, &httpErr) || httpErr.Challenge || (httpErr.Status != http.StatusNotFound && httpErr.Status != http.StatusGone && httpErr.Status != http.StatusBadRequest) {
 				return err
 			}
 			copied := *e
@@ -1234,7 +510,6 @@ func (c *Client) buildBackfillTaskMessages(
 	loaded []backfilledThread,
 	cardThreadRoot *networkid.MessageID,
 	mainTS time.Time,
-	forward bool,
 	anchor *database.Message,
 	batchMaxMainTS time.Time,
 ) ([]*bridgev2.BackfillMessage, []backfilledTaskItem) {
@@ -1283,10 +558,10 @@ func (c *Client) buildBackfillTaskMessages(
 				if ts.IsZero() || ts.Before(prevTS) {
 					ts = prevTS
 				}
-				if forward && !batchMaxMainTS.IsZero() && ts.After(batchMaxMainTS) {
+				if anchor == nil && !batchMaxMainTS.IsZero() && ts.After(batchMaxMainTS) {
 					ts = batchMaxMainTS
 				}
-				ts = clampBackfillTimestamp(ts, forward, anchor)
+				ts = clampBackfillTimestamp(ts, anchor)
 				if ts.Before(prevTS) {
 					ts = prevTS
 				}
@@ -1422,160 +697,54 @@ func (c *Client) finishBackfillBatch(room string, batch *backfilledBatchMeta) {
 	}
 }
 
-func (c *Client) saveForwardCursor(state *RoomState, lastID string, lastTS time.Time, done bool) error {
-	ctx, cancel := context.WithTimeout(c.connector.bridge.BackgroundCtx, 30*time.Second)
-	defer cancel()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	oldCursor := state.HistoryCursor
-	oldDone := state.HistoryDone
-	oldLiveCursor := state.Cursor
-	oldBaseline := state.Baseline
-	oldLinked := state.Linked
-	oldOverlap := state.Overlap
-	oldSynced := c.meta.ConfirmationsSynced
-	oldVersion := c.meta.ConfirmationVersion
-	oldRescan := c.meta.Rescan
-	if lastID != "" {
-		state.HistoryCursor = lastID
+func isBridgeableHistoryMessage(state *RoomState, m chatgpt.Message) bool {
+	if m.ID == "" || m.Created.IsZero() || m.Deleted != nil {
+		return false
 	}
-	if done {
-		state.HistoryDone = true
-		if lastID != "" {
-			state.Cursor = lastID
-			state.Baseline = lastID
-			state.Overlap = []string{lastID}
-		}
-		if !lastTS.IsZero() {
-			state.Linked = lastTS
-		}
-		c.meta.ConfirmationsSynced = true
-		c.meta.ConfirmationVersion = confirmationRenderingVersion
-		c.meta.Rescan = false
+	if m.Sender != state.DotMember && m.Sender != state.HumanMember {
+		return false
 	}
-	if err := c.login.Save(ctx); err != nil {
-		state.HistoryCursor = oldCursor
-		state.HistoryDone = oldDone
-		state.Cursor = oldLiveCursor
-		state.Baseline = oldBaseline
-		state.Linked = oldLinked
-		state.Overlap = oldOverlap
-		c.meta.ConfirmationsSynced = oldSynced
-		c.meta.ConfirmationVersion = oldVersion
-		c.meta.Rescan = oldRescan
-		return err
-	}
-	return nil
+	return m.Content.Text != "" || m.Content.Elicitation != nil || len(mappedAttachments(m, nil)) > 0
 }
 
-func (c *Client) appendHistoryPages(room, startBefore string, pages [][]chatgpt.Message, endBefore string) {
-	if len(pages) == 0 {
-		return
-	}
-	c.historyMu.Lock()
-	defer c.historyMu.Unlock()
-	if c.historyCache == nil {
-		c.historyCache = make(map[string]*roomHistoryCache)
-	}
-	cache := c.historyCache[room]
-	if cache == nil || (len(cache.pages) > 0 && cache.lastBefore != startBefore) {
-		cache = &roomHistoryCache{}
-		c.historyCache[room] = cache
-	}
-	for _, page := range pages {
-		cache.pages = append(cache.pages, slices.Clone(page))
-	}
-	if len(cache.pages) > maxCachedHistoryPages {
-		cache.pages = cache.pages[len(cache.pages)-maxCachedHistoryPages:]
-	}
-	cache.lastBefore = endBefore
+func isNotFoundError(err error) bool {
+	var httpErr *chatgpt.HTTPError
+	return errors.Is(err, chatgpt.ErrMessageNotFound) || errors.As(err, &httpErr) && httpErr.Status == http.StatusNotFound
 }
 
-func (c *Client) loadOldestHistoryMessage(ctx context.Context, api *chatgpt.Client, room, oldestID string) (*chatgpt.Message, bool, error) {
-	c.historyMu.Lock()
-	if cache := c.historyCache[room]; cache != nil {
-		for i := len(cache.pages) - 1; i >= 0; i-- {
-			for _, m := range cache.pages[i] {
-				if m.ID == oldestID {
-					copied := m
-					c.historyMu.Unlock()
-					return &copied, true, nil
-				}
-			}
+func shouldAbortBackfillOnError(ctx context.Context, err error) bool {
+	if ctx.Err() != nil || isTransportError(err) {
+		return true
+	}
+	var renewalErr *chatgpt.RenewalError
+	if errors.As(err, &renewalErr) {
+		return true
+	}
+	var httpErr *chatgpt.HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.Status == http.StatusUnauthorized ||
+			(httpErr.Status == http.StatusPaymentRequired && httpErr.Code == "deactivated_workspace") ||
+			httpErr.Status == http.StatusTooManyRequests ||
+			httpErr.Status >= 500 ||
+			httpErr.Challenge
+	}
+	return false
+}
+
+func oldestValidItemID(items []chatgpt.Message) (string, bool) {
+	for _, m := range items {
+		if m.ID != "" && !m.Created.IsZero() {
+			return m.ID, true
 		}
 	}
-	c.historyMu.Unlock()
-	m, err := api.Message(ctx, room, oldestID)
-	return m, false, err
+	return "", false
 }
 
-func (c *Client) consumeCachedOldest(room, oldestID string) {
-	c.historyMu.Lock()
-	defer c.historyMu.Unlock()
-	cache := c.historyCache[room]
-	if cache == nil || len(cache.pages) == 0 {
-		return
+func backwardPageCursor(page *chatgpt.Page) (string, bool) {
+	if page.Prev != "" {
+		return page.Prev, true
 	}
-	for len(cache.pages) > 0 {
-		lastIdx := len(cache.pages) - 1
-		page := cache.pages[lastIdx]
-		found := -1
-		for i, m := range page {
-			if m.ID == oldestID {
-				found = i
-				break
-			}
-		}
-		if found == -1 {
-			cache.pages = cache.pages[:lastIdx]
-			continue
-		}
-		if found+1 < len(page) {
-			cache.pages[lastIdx] = page[found+1:]
-		} else {
-			cache.pages = cache.pages[:lastIdx]
-		}
-		cache.nextAfter = oldestID
-		return
-	}
-}
-
-func (c *Client) consumeCachedForwardPrefix(room string, idx int, nextCursor string) {
-	c.historyMu.Lock()
-	defer c.historyMu.Unlock()
-	cache := c.historyCache[room]
-	if cache == nil || len(cache.pages) == 0 {
-		return
-	}
-	lastIdx := len(cache.pages) - 1
-	page := cache.pages[lastIdx]
-	if idx+1 < len(page) {
-		cache.pages[lastIdx] = page[idx+1:]
-	} else {
-		cache.pages = cache.pages[:lastIdx]
-	}
-	cache.nextAfter = nextCursor
-}
-
-func (c *Client) peekCachedForwardPage(room, after string) ([]chatgpt.Message, bool) {
-	c.historyMu.Lock()
-	defer c.historyMu.Unlock()
-	cache := c.historyCache[room]
-	if cache == nil || len(cache.pages) == 0 || cache.nextAfter != after {
-		return nil, false
-	}
-	return slices.Clone(cache.pages[len(cache.pages)-1]), true
-}
-
-func (c *Client) popCachedForwardPage(room, lastID string) {
-	c.historyMu.Lock()
-	defer c.historyMu.Unlock()
-	cache := c.historyCache[room]
-	if cache == nil || len(cache.pages) == 0 {
-		return
-	}
-	cache.pages = cache.pages[:len(cache.pages)-1]
-	cache.nextAfter = lastID
+	return oldestValidItemID(page.Items)
 }
 
 func (c *Client) recordPickerAnswers(room string, state *RoomState, items []chatgpt.Message) {
@@ -1652,7 +821,6 @@ func (c *Client) clearBackfillMediaFailure(key string) {
 func (c *Client) clearHistoryCache(room string) {
 	c.historyMu.Lock()
 	defer c.historyMu.Unlock()
-	delete(c.historyCache, room)
 	delete(c.pickerAnswers, room)
 	delete(c.messageCache, room)
 }

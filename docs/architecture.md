@@ -30,16 +30,16 @@ connect and every 30 minutes.
 
 ## Messages and recovery
 
-When backfill is enabled, new logins discover the oldest message in the Dot chat
-and stream history chronologically forward in 32-message batches (starting with a
-single-message initial batch) so every historical message enters `/sync` and
-local client search with zero notifications or unread counts. Existing logins
-backfill pre-link history once through the BridgeV2 backward backfill queue
-without recreating the room. REST polling fetches new messages and rechecks
-recent ones every 3 seconds, or every 30 seconds while the native WebSocket is
-connected. Normal polls skip unchanged recent messages, and targeted refreshes
-update already-bridged messages (including pre-link messages) when edits or
-reactions arrive.
+When backfill is enabled, new logins import the latest 32 messages on room
+creation so the chat appears immediately and live messaging works right away,
+then seed the BridgeV2 backward backfill queue to import all older messages down
+to the first message in 32-message batches (and on demand when scrolling up)
+with zero notifications or unread counts. Existing logins backfill pre-link
+history through the same backward backfill queue without recreating the room.
+REST polling fetches new messages and rechecks recent ones every 3 seconds, or
+every 30 seconds while the native WebSocket is connected. Normal polls skip
+unchanged recent messages, and targeted refreshes update already-bridged
+messages (including pre-link messages) when edits or reactions arrive.
 
 Native message IDs and stable attachment-part IDs map to Matrix events.
 Delivery is synchronous, with checkpoints saved after all parts are persisted.
