@@ -68,7 +68,8 @@ type Client struct {
 	historyMu          sync.Mutex
 	pickerAnswers      map[string]map[string]int
 	messageCache       map[string]map[string]chatgpt.Message
-	backfillMediaFails map[string]int
+	backfillMediaFails map[string]map[string]int
+	backfillCursors    map[string]*cursorHistory
 	connectedAt        time.Time
 }
 
@@ -232,6 +233,7 @@ func (c *Client) run(ctx context.Context) {
 	c.pickerAnswers = nil
 	c.messageCache = nil
 	c.backfillMediaFails = nil
+	c.backfillCursors = nil
 	c.historyMu.Unlock()
 	for _, watch := range c.threadMessages {
 		watch.NextRefresh = time.Time{}
@@ -518,6 +520,9 @@ func (c *Client) verify(ctx context.Context, api *chatgpt.Client) error {
 			c.connectedAt = time.Now()
 		}
 		c.mu.Unlock()
+		c.stateMu.Lock()
+		c.loggedOut.Store(false)
+		c.stateMu.Unlock()
 		info := c.chatInfo(state)
 		if portal.MXID == "" {
 			if err = portal.CreateMatrixRoom(ctx, c.login, info); err != nil {

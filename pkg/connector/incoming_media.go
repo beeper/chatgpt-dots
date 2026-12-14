@@ -302,10 +302,13 @@ func incomingSaved(m chatgpt.Message, existing []*database.Message) bool {
 }
 
 func (c *Client) convertIncoming(ctx context.Context, state *RoomState, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, m chatgpt.Message, existing []*database.Message) (*bridgev2.ConvertedMessage, error) {
-	return c.convertIncomingMessage(ctx, state, portal, intent, m, existing, true)
+	c.mu.RLock()
+	api := c.api
+	c.mu.RUnlock()
+	return c.convertIncomingMessage(ctx, api, state, portal, intent, m, existing, true)
 }
 
-func (c *Client) convertIncomingMessage(ctx context.Context, state *RoomState, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, m chatgpt.Message, existing []*database.Message, resolveReply bool) (*bridgev2.ConvertedMessage, error) {
+func (c *Client) convertIncomingMessage(ctx context.Context, api *chatgpt.Client, state *RoomState, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, m chatgpt.Message, existing []*database.Message, resolveReply bool) (*bridgev2.ConvertedMessage, error) {
 	revisions := incomingRevisions(m, existing)
 	current := make(map[networkid.PartID]bool)
 	for _, old := range existing {
@@ -346,9 +349,6 @@ func (c *Client) convertIncomingMessage(ctx context.Context, state *RoomState, p
 	if m.Deleted != nil || (m.Content.Text == "" && m.Content.Elicitation == nil && len(attachments) == 0) {
 		return result, nil
 	}
-	c.mu.RLock()
-	api := c.api
-	c.mu.RUnlock()
 	add := func(id networkid.PartID, content *event.MessageEventContent, thread *chatgpt.ThreadStatus, attachment *incomingAttachment, media *event.MessageEventContent) {
 		confirmation := ""
 		elicitationStatus := ""
@@ -420,36 +420,52 @@ func (c *Client) convertIncomingMessage(ctx context.Context, state *RoomState, p
 					break
 				}
 			}
+			exhausted := false
 			if media == nil {
-				content, err = incomingFile(ctx, api, state, portal, intent, attachment.FileID)
+				mediaKey := m.ID + "\x00" + attachment.FileID
+				if !resolveReply && c.backfillMediaExhausted(state.Profile.Room, mediaKey) {
+					content = &event.MessageEventContent{MsgType: event.MsgNotice, Body: "[ChatGPT attachment unavailable: ChatGPT attachment download is not ready]"}
+					exhausted = true
+				} else {
+					content, err = incomingFile(ctx, api, state, portal, intent, attachment.FileID)
+				}
 			}
 			if err != nil {
 				var unavailable *chatgpt.AttachmentUnavailableError
 				var storage *chatgpt.AttachmentStorageError
-				var httpErr *chatgpt.HTTPError
 				if ctx.Err() != nil {
 					return nil, err
 				}
 				if errors.As(err, &unavailable) {
 					content = &event.MessageEventContent{MsgType: event.MsgNotice, Body: "[ChatGPT attachment unavailable: " + unavailable.Reason + "]"}
-				} else if !resolveReply && ((errors.As(err, &storage) && (storage.NotReady || storage.Status == http.StatusForbidden || storage.Status == http.StatusBadRequest)) || (errors.As(err, &httpErr) && !httpErr.Challenge && (httpErr.Status == http.StatusForbidden || httpErr.Status == http.StatusBadRequest))) {
-					reason := err.Error()
-					if storage != nil {
-						reason = storage.Reason
-					}
-					if c.recordBackfillMediaFailure(m.ID+"\x00"+attachment.FileID) < maxMessageAttempts {
+				} else if !resolveReply {
+					if errors.As(err, &storage) {
+						if storage.NotReady {
+							mediaKey := m.ID + "\x00" + attachment.FileID
+							if time.Since(m.Created) > 10*time.Minute || c.recordBackfillMediaFailure(state.Profile.Room, mediaKey) >= maxMessageAttempts {
+								content = &event.MessageEventContent{MsgType: event.MsgNotice, Body: "[ChatGPT attachment unavailable: " + storage.Reason + "]"}
+							} else {
+								return nil, err
+							}
+						} else if storage.Status >= 400 && storage.Status < 500 && storage.Status != http.StatusRequestTimeout && storage.Status != http.StatusTooEarly && storage.Status != http.StatusTooManyRequests {
+							content = &event.MessageEventContent{MsgType: event.MsgNotice, Body: "[ChatGPT attachment unavailable: " + storage.Reason + "]"}
+						} else {
+							return nil, fmt.Errorf("%w: %w", bridgev2.ErrIgnoringRemoteEvent, err)
+						}
+					} else if !shouldAbortBackfillOnError(ctx, err) {
+						content = &event.MessageEventContent{MsgType: event.MsgNotice, Body: "[ChatGPT attachment unavailable: " + err.Error() + "]"}
+					} else {
 						return nil, err
 					}
-					content = &event.MessageEventContent{MsgType: event.MsgNotice, Body: "[ChatGPT attachment unavailable: " + reason + "]"}
 				} else if errors.As(err, &storage) {
 					return nil, fmt.Errorf("%w: %w", bridgev2.ErrIgnoringRemoteEvent, err)
 				} else {
 					return nil, err
 				}
-			} else if !resolveReply {
-				c.clearBackfillMediaFailure(m.ID + "\x00" + attachment.FileID)
+			} else if !resolveReply && !exhausted {
+				c.clearBackfillMediaFailure(state.Profile.Room, m.ID+"\x00"+attachment.FileID)
 			}
-			if err == nil && media == nil {
+			if err == nil && !exhausted && media == nil {
 				cached := *content
 				media = &cached
 			}
@@ -502,7 +518,7 @@ func incomingFile(ctx context.Context, api *chatgpt.Client, state *RoomState, po
 		return nil, ctx.Err()
 	}
 	var httpErr mautrix.HTTPError
-	if errors.Is(err, mautrix.MTooLarge) || (errors.As(err, &httpErr) && httpErr.IsStatus(http.StatusRequestEntityTooLarge)) {
+	if errors.Is(err, bridgev2.ErrMediaTooLarge) || errors.Is(err, mautrix.MTooLarge) || (errors.As(err, &httpErr) && httpErr.IsStatus(http.StatusRequestEntityTooLarge)) {
 		return nil, &chatgpt.AttachmentUnavailableError{Reason: "file exceeds the Matrix media limit"}
 	} else if err != nil {
 		status := 0

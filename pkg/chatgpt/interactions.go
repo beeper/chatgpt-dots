@@ -125,9 +125,7 @@ func (c *Client) AnswerOptionPicker(ctx context.Context, room, messageID, reques
 		"message_metadata":  map[string]any{"option_picker": map[string]any{"selection": selection}},
 	}
 	var m Message
-	c.authMu.Lock()
-	defer c.authMu.Unlock()
-	err := c.request(ctx, http.MethodPost, "https://chatgpt.com/backend-api/messaging/rooms/"+url.PathEscape(room)+"/messages", body, &m)
+	err := c.request(ctx, http.MethodPost, "https://chatgpt.com/backend-api/messaging/rooms/"+url.PathEscape(room)+"/messages", c.currentAccessToken(), body, &m)
 	if err == nil && (m.ID == "" || m.RequestID != requestID) {
 		err = errors.New("ChatGPT did not return the selection message")
 	}

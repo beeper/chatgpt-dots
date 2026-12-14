@@ -29,6 +29,7 @@ const (
 
 type backfilledTaskItem struct {
 	id         networkid.MessageID
+	mxid       id.EventID
 	threadRoot networkid.MessageID
 }
 
@@ -43,6 +44,11 @@ type backfilledBatchMeta struct {
 	unsettled []string
 }
 
+type cursorHistory struct {
+	lastBatch map[string]bool
+	visited   map[string]bool
+}
+
 var _ bridgev2.BackfillingNetworkAPI = (*Client)(nil)
 
 func (c *Client) backfillEnabled() bool {
@@ -50,21 +56,20 @@ func (c *Client) backfillEnabled() bool {
 }
 
 func (c *Client) resumeInterruptedBackfill(ctx context.Context, key networkid.PortalKey) {
-	task, err := c.connector.bridge.DB.BackfillTask.GetNextForPortal(ctx, key, true)
-	if err != nil || task == nil || task.UserLoginID != c.login.ID || task.IsDone || task.QueueDone {
-		return
-	}
 	cutoff := c.connector.startedAt
 	c.mu.RLock()
 	if c.connectedAt.After(cutoff) {
 		cutoff = c.connectedAt
 	}
 	c.mu.RUnlock()
-	if !task.DispatchedAt.IsZero() && task.DispatchedAt.Before(cutoff) && task.CompletedAt.IsZero() {
-		task.NextDispatchMinTS = time.Now()
-		if err = c.connector.bridge.DB.BackfillTask.Update(ctx, task); err != nil {
-			c.login.Log.Warn().Err(err).Object("portal_key", key).Msg("Could not resume interrupted backfill task")
-		}
+	now := time.Now().UnixNano()
+	_, err := c.connector.bridge.DB.BackfillTask.GetDB().Exec(
+		ctx,
+		`UPDATE backfill_task SET next_dispatch_min_ts=$1 WHERE bridge_id=$2 AND portal_id=$3 AND portal_receiver=$4 AND user_login_id=$5 AND is_done=false AND queue_done=false AND dispatched_at IS NOT NULL AND dispatched_at<$6 AND completed_at IS NULL AND next_dispatch_min_ts>$1`,
+		now, c.connector.bridge.ID, key.ID, key.Receiver, c.login.ID, cutoff.UnixNano(),
+	)
+	if err != nil {
+		c.login.Log.Warn().Err(err).Object("portal_key", key).Msg("Could not resume interrupted backfill task")
 	}
 }
 
@@ -109,8 +114,11 @@ func (c *Client) FetchMessages(ctx context.Context, params bridgev2.FetchMessage
 		state = c.meta.Rooms[string(params.Portal.ID)]
 		c.mu.RUnlock()
 	}
-	if api == nil || runCtx == nil || runCtx.Err() != nil || !c.IsLoggedIn() || state == nil {
+	if api == nil || runCtx == nil || runCtx.Err() != nil || !c.IsLoggedIn() {
 		return nil, errors.New("ChatGPT connection is not ready for backfill")
+	}
+	if state == nil {
+		return nil, nil
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(runCtx, cancel)
@@ -118,7 +126,20 @@ func (c *Client) FetchMessages(ctx context.Context, params bridgev2.FetchMessage
 	if runCtx.Err() != nil {
 		cancel()
 	}
-	return c.fetchHistoryPage(ctx, api, state, params)
+	resp, err := c.fetchHistoryPage(ctx, api, state, params)
+	if err != nil {
+		c.handleBackfillAuthError(err)
+		return nil, err
+	}
+	return resp, nil
+}
+
+func (c *Client) handleBackfillAuthError(err error) {
+	var renewalErr *chatgpt.RenewalError
+	var httpErr *chatgpt.HTTPError
+	if errors.As(err, &renewalErr) || (errors.As(err, &httpErr) && (httpErr.Status == http.StatusUnauthorized || (httpErr.Status == http.StatusPaymentRequired && httpErr.Code == "deactivated_workspace"))) {
+		c.state(err)
+	}
 }
 
 func (c *Client) fetchHistoryPage(ctx context.Context, api *chatgpt.Client, state *RoomState, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
@@ -146,46 +167,23 @@ func (c *Client) fetchHistoryPage(ctx context.Context, api *chatgpt.Client, stat
 		}
 	}
 	updateTask := params.Forward && params.AnchorMessage == nil
+	if params.Cursor != "" && c.hasCompletedBackfillCursor(room, before) {
+		c.clearHistoryCache(room)
+		return &bridgev2.FetchMessagesResponse{
+			Forward:                 params.Forward,
+			MarkRead:                true,
+			UpdateBackfillTask:      updateTask,
+			HasMore:                 false,
+			AggressiveDeduplication: true,
+		}, nil
+	}
 	seen := make(map[string]bool)
+	var visitedCursors []string
 	for attempt := 0; attempt < maxEmptyBackwardPages; attempt++ {
 		if seen[before] {
 			return nil, errors.New("provider backward pagination repeated")
 		}
-		seen[before] = true
-		var baselineMsg *chatgpt.Message
-		if includeBaseline {
-			includeBaseline = false
-			fetched, err := api.Message(ctx, room, baseline)
-			if err != nil && !isNotFoundError(err) {
-				return nil, err
-			}
-			if err == nil && fetched != nil {
-				baselineMsg = fetched
-			}
-		}
-		pageLimit := limit
-		if baselineMsg != nil && pageLimit > 1 {
-			pageLimit = limit - 1
-		}
-		page, err := api.MessagesBefore(ctx, room, before, pageLimit)
-		if err != nil {
-			return nil, err
-		}
-		sort.SliceStable(page.Items, func(a, b int) bool { return page.Items[a].Created.Before(page.Items[b].Created) })
-		items := slices.Clone(page.Items)
-		if baselineMsg != nil {
-			duplicate := false
-			for _, item := range items {
-				if item.ID == baselineMsg.ID {
-					duplicate = true
-					break
-				}
-			}
-			if !duplicate {
-				items = append(items, *baselineMsg)
-			}
-		}
-		if len(items) == 0 && page.Prev == "" {
+		if !includeBaseline && c.hasCompletedBackfillCursor(room, before) {
 			c.clearHistoryCache(room)
 			return &bridgev2.FetchMessagesResponse{
 				Forward:                 params.Forward,
@@ -195,18 +193,77 @@ func (c *Client) fetchHistoryPage(ctx context.Context, api *chatgpt.Client, stat
 				AggressiveDeduplication: true,
 			}, nil
 		}
-		sort.SliceStable(items, func(a, b int) bool { return items[a].Created.Before(items[b].Created) })
-		c.recordPickerAnswers(room, state, items)
-		c.rememberMessages(room, items)
-		hasMore := len(page.Items) >= pageLimit || page.Prev != ""
-		nextBefore, ok := backwardPageCursor(page)
-		if !ok && baselineMsg != nil {
+		seen[before] = true
+		var baselineMsg *chatgpt.Message
+		if includeBaseline {
+			includeBaseline = false
+			fetched, err := api.Message(ctx, room, baseline)
+			if err != nil && shouldAbortBackfillOnError(ctx, err) {
+				return nil, err
+			}
+			if err == nil && fetched != nil {
+				baselineMsg = fetched
+			}
+		}
+		baselineOnly := baselineMsg != nil && limit == 1 && isBridgeableHistoryMessage(state, *baselineMsg)
+		pageLimit := limit
+		if baselineMsg != nil && pageLimit > 1 {
+			pageLimit = limit - 1
+		}
+		page, err := api.MessagesBefore(ctx, room, before, pageLimit)
+		if err != nil {
+			return nil, err
+		}
+		orderHistoryMessages(page.Items)
+		var items []chatgpt.Message
+		var hasMore bool
+		var nextBefore string
+		var ok bool
+		if baselineOnly {
+			items = []chatgpt.Message{*baselineMsg}
+			hasMore = len(page.Items) > 0 || page.Prev != ""
 			nextBefore = baselineMsg.ID
 			ok = nextBefore != ""
+		} else {
+			items = slices.Clone(page.Items)
+			if baselineMsg != nil {
+				duplicate := false
+				for _, item := range items {
+					if item.ID == baselineMsg.ID {
+						duplicate = true
+						break
+					}
+				}
+				if !duplicate {
+					items = append(items, *baselineMsg)
+				}
+			}
+			if len(items) == 0 && page.Prev == "" {
+				c.clearHistoryCache(room)
+				return &bridgev2.FetchMessagesResponse{
+					Forward:                 params.Forward,
+					MarkRead:                true,
+					UpdateBackfillTask:      updateTask,
+					HasMore:                 false,
+					AggressiveDeduplication: true,
+				}, nil
+			}
+			orderHistoryMessages(items)
+			hasMore = len(page.Items) >= pageLimit || page.Prev != ""
+			nextBefore, ok = backwardPageCursor(page)
+			if !ok && baselineMsg != nil {
+				nextBefore = baselineMsg.ID
+				ok = nextBefore != ""
+			}
+			if hasMore && (!ok || nextBefore == before) {
+				return nil, errors.New("provider backward pagination did not advance")
+			}
+			if before != "" {
+				visitedCursors = append(visitedCursors, before)
+			}
 		}
-		if hasMore && (!ok || nextBefore == before) {
-			return nil, errors.New("provider backward pagination did not advance")
-		}
+		c.recordPickerAnswers(room, state, items)
+		c.rememberMessages(room, items)
 		if params.AnchorMessage == nil && !linked.IsZero() {
 			filtered := items[:0]
 			for _, item := range items {
@@ -224,6 +281,7 @@ func (c *Client) fetchHistoryPage(ctx context.Context, api *chatgpt.Client, stat
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
+			cursors := slices.Clone(visitedCursors)
 			return &bridgev2.FetchMessagesResponse{
 				Messages:                batch.messages,
 				Cursor:                  networkid.PaginationCursor(nextBefore),
@@ -236,12 +294,15 @@ func (c *Client) fetchHistoryPage(ctx context.Context, api *chatgpt.Client, stat
 					c.finishBackfillBatch(room, batch)
 					if !hasMore {
 						c.clearHistoryCache(room)
+					} else {
+						c.markCompletedBackfillCursors(room, cursors)
 					}
 				},
 			}, nil
 		}
 		before = nextBefore
 	}
+	cursors := slices.Clone(visitedCursors)
 	return &bridgev2.FetchMessagesResponse{
 		Cursor:                  networkid.PaginationCursor(before),
 		HasMore:                 true,
@@ -249,7 +310,65 @@ func (c *Client) fetchHistoryPage(ctx context.Context, api *chatgpt.Client, stat
 		MarkRead:                true,
 		UpdateBackfillTask:      updateTask,
 		AggressiveDeduplication: true,
+		CompleteCallback: func() {
+			c.markCompletedBackfillCursors(room, cursors)
+		},
 	}, nil
+}
+
+func orderHistoryMessages(items []chatgpt.Message) {
+	if len(items) < 2 {
+		return
+	}
+	if items[0].Created.After(items[len(items)-1].Created) {
+		slices.Reverse(items)
+	}
+	sort.SliceStable(items, func(a, b int) bool {
+		return items[a].Created.Before(items[b].Created)
+	})
+	for start := 0; start < len(items); {
+		end := start + 1
+		for end < len(items) && items[end].Created.Equal(items[start].Created) {
+			end++
+		}
+		if end-start > 1 {
+			orderEqualTimestampRun(items[start:end])
+		}
+		start = end
+	}
+}
+
+func orderEqualTimestampRun(run []chatgpt.Message) {
+	byID := make(map[string]int, len(run))
+	for i, m := range run {
+		if m.ID != "" {
+			byID[m.ID] = i
+		}
+	}
+	visited := make([]uint8, len(run))
+	ordered := make([]chatgpt.Message, 0, len(run))
+	var visit func(int)
+	visit = func(i int) {
+		if visited[i] != 0 {
+			return
+		}
+		visited[i] = 1
+		target := ""
+		if run[i].ReplyTo != nil && run[i].ReplyTo.MessageID != "" {
+			target = run[i].ReplyTo.MessageID
+		} else if run[i].ReplyRootMessageID != "" {
+			target = run[i].ReplyRootMessageID
+		}
+		if dep, ok := byID[target]; ok && dep != i {
+			visit(dep)
+		}
+		visited[i] = 2
+		ordered = append(ordered, run[i])
+	}
+	for i := range run {
+		visit(i)
+	}
+	copy(run, ordered)
 }
 
 func (c *Client) convertBackfillItems(ctx context.Context, api *chatgpt.Client, state *RoomState, portal *bridgev2.Portal, items []chatgpt.Message, anchor *database.Message) (*backfilledBatchMeta, error) {
@@ -335,9 +454,25 @@ func (c *Client) convertBackfillItems(ctx context.Context, api *chatgpt.Client, 
 		return nil, err
 	}
 	out := &backfilledBatchMeta{}
+	seenMsgIDs := make(map[networkid.MessageID]bool, len(items))
+	keptTaskIDs := make(map[networkid.MessageID]bool)
 	for _, res := range results {
-		out.messages = append(out.messages, res.messages...)
-		out.taskItems = append(out.taskItems, res.taskItems...)
+		for _, msg := range res.messages {
+			if seenMsgIDs[msg.ID] {
+				continue
+			}
+			seenMsgIDs[msg.ID] = true
+			out.messages = append(out.messages, msg)
+			if isTaskItem(msg.ID) {
+				keptTaskIDs[msg.ID] = true
+			}
+		}
+		for _, taskItem := range res.taskItems {
+			if keptTaskIDs[taskItem.id] {
+				out.taskItems = append(out.taskItems, taskItem)
+				delete(keptTaskIDs, taskItem.id)
+			}
+		}
 		if res.unsettled {
 			out.unsettled = append(out.unsettled, res.msgID)
 		}
@@ -368,7 +503,7 @@ func (c *Client) convertBackfillMessage(
 	if err != nil {
 		return nil, nil, false, err
 	}
-	converted, err := c.convertIncomingMessage(ctx, state, portal, intent, m, nil, false)
+	converted, err := c.convertIncomingMessage(ctx, api, state, portal, intent, m, nil, false)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -412,8 +547,7 @@ func (c *Client) normalizeBackfillPrompt(ctx context.Context, api *chatgpt.Clien
 	if e := m.Content.Elicitation; e != nil && (e.Status == "" || e.Status == "pending") {
 		observed, err := api.ReadElicitation(ctx, state.Profile.Room, m.ID)
 		if err != nil {
-			var httpErr *chatgpt.HTTPError
-			if !errors.As(err, &httpErr) || httpErr.Challenge || (httpErr.Status != http.StatusNotFound && httpErr.Status != http.StatusGone && httpErr.Status != http.StatusBadRequest) {
+			if shouldAbortBackfillOnError(ctx, err) {
 				return err
 			}
 			copied := *e
@@ -434,6 +568,9 @@ func (c *Client) normalizeBackfillPrompt(ctx context.Context, api *chatgpt.Clien
 	}
 	if picker, ok := m.OptionPicker(); ok && picker.Selected == nil && m.Content.Elicitation == nil {
 		selected, known := c.cachedPickerAnswer(state.Profile.Room, m.ID)
+		if known && (selected < 0 || selected >= len(picker.Options)) {
+			selected = -1
+		}
 		if !known {
 			outcome, err := c.optionPickerOutcome(ctx, api, state, m, picker)
 			if err != nil {
@@ -550,6 +687,9 @@ func (c *Client) buildBackfillTaskMessages(
 					continue
 				}
 				bridgedItems[itemID] = true
+				if existing, err := c.connector.bridge.DB.Message.GetFirstPartByID(ctx, c.login.ID, itemID); err == nil && existing != nil {
+					continue
+				}
 				itemSender := bridgev2.EventSender{Sender: c.dotID(state)}
 				if item.FromUser {
 					itemSender = bridgev2.EventSender{Sender: c.GetUserID(), SenderLogin: c.login.ID, IsFromMe: true}
@@ -572,8 +712,9 @@ func (c *Client) buildBackfillTaskMessages(
 				}
 				if canBatchSend {
 					content.GetRelatesTo().SetThread(rootMXID, prevMXID)
-					prevMXID = portal.Bridge.Matrix.GenerateDeterministicEventID(portal.MXID, portal.PortalKey, itemID, "")
-					taskRecords = append(taskRecords, backfilledTaskItem{id: itemID, threadRoot: rootID})
+					itemMXID := portal.Bridge.Matrix.GenerateDeterministicEventID(portal.MXID, portal.PortalKey, itemID, "")
+					prevMXID = itemMXID
+					taskRecords = append(taskRecords, backfilledTaskItem{id: itemID, mxid: itemMXID, threadRoot: rootID})
 				} else {
 					rootCopy := rootID
 					converted.ThreadRoot = &rootCopy
@@ -609,11 +750,11 @@ func (c *Client) resolveBackfillReply(ctx context.Context, api *chatgpt.Client, 
 	if !ok {
 		fetched, err := api.Message(ctx, state.Profile.Room, string(targetID))
 		if err != nil {
-			if isNotFoundError(err) {
-				converted.ReplyTo = nil
-				return nil
+			if shouldAbortBackfillOnError(ctx, err) {
+				return err
 			}
-			return err
+			converted.ReplyTo = nil
+			return nil
 		}
 		target = *fetched
 		c.rememberMessages(state.Profile.Room, []chatgpt.Message{target})
@@ -683,7 +824,7 @@ func (c *Client) finishBackfillBatch(room string, batch *backfilledBatchMeta) {
 		defer cancel()
 		for _, item := range batch.taskItems {
 			part, err := c.connector.bridge.DB.Message.GetFirstPartByID(ctx, c.login.ID, item.id)
-			if err != nil || part == nil || part.ThreadRoot == item.threadRoot {
+			if err != nil || part == nil || part.ThreadRoot != "" || (item.mxid != "" && part.MXID != item.mxid) {
 				continue
 			}
 			part.ThreadRoot = item.threadRoot
@@ -707,17 +848,16 @@ func isBridgeableHistoryMessage(state *RoomState, m chatgpt.Message) bool {
 	return m.Content.Text != "" || m.Content.Elicitation != nil || len(mappedAttachments(m, nil)) > 0
 }
 
-func isNotFoundError(err error) bool {
-	var httpErr *chatgpt.HTTPError
-	return errors.Is(err, chatgpt.ErrMessageNotFound) || errors.As(err, &httpErr) && httpErr.Status == http.StatusNotFound
-}
-
 func shouldAbortBackfillOnError(ctx context.Context, err error) bool {
 	if ctx.Err() != nil || isTransportError(err) {
 		return true
 	}
 	var renewalErr *chatgpt.RenewalError
 	if errors.As(err, &renewalErr) {
+		return true
+	}
+	var schemaErr *chatgpt.SchemaError
+	if errors.As(err, &schemaErr) && schemaErr.Truncated {
 		return true
 	}
 	var httpErr *chatgpt.HTTPError
@@ -798,24 +938,67 @@ func (c *Client) cachedMessage(room, messageID string) (chatgpt.Message, bool) {
 	return m, ok
 }
 
-func (c *Client) recordBackfillMediaFailure(key string) int {
+func (c *Client) recordBackfillMediaFailure(room, key string) int {
 	c.historyMu.Lock()
 	defer c.historyMu.Unlock()
 	if c.backfillMediaFails == nil {
-		c.backfillMediaFails = make(map[string]int)
+		c.backfillMediaFails = make(map[string]map[string]int)
 	}
-	c.backfillMediaFails[key]++
-	count := c.backfillMediaFails[key]
-	if count >= maxMessageAttempts {
-		delete(c.backfillMediaFails, key)
+	fails := c.backfillMediaFails[room]
+	if fails == nil {
+		fails = make(map[string]int)
+		c.backfillMediaFails[room] = fails
 	}
-	return count
+	if len(fails) >= maxCachedMessages && fails[key] == 0 {
+		clear(fails)
+	}
+	fails[key]++
+	return fails[key]
 }
 
-func (c *Client) clearBackfillMediaFailure(key string) {
+func (c *Client) backfillMediaExhausted(room, key string) bool {
 	c.historyMu.Lock()
 	defer c.historyMu.Unlock()
-	delete(c.backfillMediaFails, key)
+	return c.backfillMediaFails[room][key] >= maxMessageAttempts
+}
+
+func (c *Client) clearBackfillMediaFailure(room, key string) {
+	c.historyMu.Lock()
+	defer c.historyMu.Unlock()
+	delete(c.backfillMediaFails[room], key)
+}
+
+func (c *Client) hasCompletedBackfillCursor(room, cursor string) bool {
+	if cursor == "" {
+		return false
+	}
+	c.historyMu.Lock()
+	defer c.historyMu.Unlock()
+	hist := c.backfillCursors[room]
+	return hist != nil && !hist.lastBatch[cursor] && hist.visited[cursor]
+}
+
+func (c *Client) markCompletedBackfillCursors(room string, cursors []string) {
+	if len(cursors) == 0 {
+		return
+	}
+	c.historyMu.Lock()
+	defer c.historyMu.Unlock()
+	if c.backfillCursors == nil {
+		c.backfillCursors = make(map[string]*cursorHistory)
+	}
+	hist := c.backfillCursors[room]
+	if hist == nil {
+		hist = &cursorHistory{visited: make(map[string]bool, len(cursors))}
+		c.backfillCursors[room] = hist
+	}
+	hist.lastBatch = make(map[string]bool, len(cursors))
+	for _, cursor := range cursors {
+		if cursor != "" {
+			hist.visited[cursor] = true
+			hist.lastBatch[cursor] = true
+		}
+	}
 }
 
 func (c *Client) clearHistoryCache(room string) {
@@ -823,4 +1006,6 @@ func (c *Client) clearHistoryCache(room string) {
 	defer c.historyMu.Unlock()
 	delete(c.pickerAnswers, room)
 	delete(c.messageCache, room)
+	delete(c.backfillMediaFails, room)
+	delete(c.backfillCursors, room)
 }

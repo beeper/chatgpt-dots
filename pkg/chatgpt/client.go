@@ -267,6 +267,7 @@ func (e *HTTPError) Error() string {
 type Client struct {
 	credentials        Credentials
 	Identity           Identity
+	tokenExpires       time.Time
 	http               *http.Client
 	rooms              map[string]bool
 	mu                 sync.RWMutex
@@ -279,7 +280,7 @@ func New(c Credentials, transport http.RoundTripper) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{credentials: c, Identity: identity, http: &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, rooms: map[string]bool{}}, nil
+	return &Client{credentials: c, Identity: identity, tokenExpires: identity.Expires, http: &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, rooms: map[string]bool{}}, nil
 }
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
 	return c.doAt(ctx, "https://chatgpt.com/backend-api", method, path, body, out)
@@ -299,25 +300,54 @@ func (c *Client) doAt(ctx context.Context, origin, method, path string, body, ou
 	}
 	return c.attempt(ctx, origin, method, path, body, out)
 }
-func (c *Client) attempt(ctx context.Context, origin, method, path string, body, out any) error {
+func (c *Client) expiresLocked() time.Time {
+	if !c.tokenExpires.IsZero() {
+		return c.tokenExpires
+	}
+	return c.Identity.Expires
+}
+func (c *Client) currentAccessToken() string {
 	c.authMu.Lock()
 	defer c.authMu.Unlock()
-	if time.Until(c.Identity.Expires) < 5*time.Minute {
+	return c.credentials.AccessToken
+}
+func (c *Client) ensureAccessToken(ctx context.Context) (string, error) {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	if time.Until(c.expiresLocked()) < 5*time.Minute {
 		if err := c.refresh(ctx); err != nil {
-			return err
+			return "", err
 		}
 	}
-	err := c.request(ctx, method, origin+path, body, out)
+	return c.credentials.AccessToken, nil
+}
+func (c *Client) refreshAccessToken(ctx context.Context, failedToken string) (string, error) {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	if c.credentials.AccessToken == failedToken {
+		if err := c.refresh(ctx); err != nil {
+			return "", err
+		}
+	}
+	return c.credentials.AccessToken, nil
+}
+func (c *Client) attempt(ctx context.Context, origin, method, path string, body, out any) error {
+	token, err := c.ensureAccessToken(ctx)
+	if err != nil {
+		return err
+	}
+	err = c.request(ctx, method, origin+path, token, body, out)
 	var authError *HTTPError
 	if errors.As(err, &authError) && authError.Status == 401 {
-		if err = c.refresh(ctx); err != nil {
+		token, err = c.refreshAccessToken(ctx, token)
+		if err != nil {
 			return err
 		}
-		err = c.request(ctx, method, origin+path, body, out)
+		err = c.request(ctx, method, origin+path, token, body, out)
 	}
 	return err
 }
-func (c *Client) request(ctx context.Context, method, target string, body, out any) error {
+func (c *Client) request(ctx context.Context, method, target, token string, body, out any) error {
 	var reader io.Reader
 	contentType := "application/json"
 	if raw, ok := body.(*multipartPayload); ok {
@@ -334,7 +364,7 @@ func (c *Client) request(ctx context.Context, method, target string, body, out a
 	if err != nil {
 		return errors.New("invalid provider request")
 	}
-	req.Header.Set("Authorization", "Bearer "+c.credentials.AccessToken)
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("ChatGPT-Account-Id", c.Identity.Account)
 	req.Header.Set("X-OpenAI-Expected-Account-Id", c.Identity.Account)
 	req.Header.Set("Content-Type", contentType)
@@ -473,7 +503,7 @@ func (c *Client) refresh(ctx context.Context) error {
 		return &RenewalError{Unreadable: true}
 	}
 	sameValidToken := identity.Account == c.Identity.Account && identity.User == c.Identity.User && time.Until(identity.Expires) > 0 &&
-		(session.Access == c.credentials.AccessToken || !identity.Expires.After(c.Identity.Expires))
+		(session.Access == c.credentials.AccessToken || !identity.Expires.After(c.expiresLocked()))
 	if !sameValidToken && (identity.Account != c.Identity.Account || identity.User != c.Identity.User || time.Until(identity.Expires) < time.Minute) {
 		return &RenewalError{
 			AccountChanged: identity.Account != c.Identity.Account,
@@ -487,8 +517,7 @@ func (c *Client) refresh(ctx context.Context) error {
 		}
 	}
 	c.credentials = updated
-	c.Identity.Issued = identity.Issued
-	c.Identity.Expires = identity.Expires
+	c.tokenExpires = identity.Expires
 	return nil
 }
 func (c *Client) Discover(ctx context.Context) ([]Profile, error) {
