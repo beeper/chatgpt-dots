@@ -389,8 +389,6 @@ func (c *Client) respondElicitation(ctx context.Context, room, message, fingerpr
 	}
 	// Do not retry a confirmation POST, even after a 401: the user action may
 	// already have reached the runtime. The caller persists its reservation first.
-	c.authMu.Lock()
-	defer c.authMu.Unlock()
-	err = c.request(ctx, "POST", "https://chatgpt.com/backend-api"+path+"/response", body, &response)
+	err = c.request(ctx, "POST", "https://chatgpt.com/backend-api"+path+"/response", c.currentAccessToken(), body, &response)
 	return err == nil && response.Status == "applied", err
 }

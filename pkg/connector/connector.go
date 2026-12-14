@@ -15,6 +15,7 @@ import (
 
 type Connector struct {
 	bridge     *bridgev2.Bridge
+	startedAt  time.Time
 	loginMu    sync.Mutex
 	loggingOut map[networkid.UserLoginID]bool
 }
@@ -41,6 +42,7 @@ func (c *Connector) Start(context.Context) error {
 	if !c.bridge.Config.SplitPortals || c.bridge.Config.AsyncEvents || c.bridge.Config.PortalEventBuffer != 0 {
 		return errors.New("ChatGPT Dots requires split portals and synchronous, unbuffered portal events")
 	}
+	c.startedAt = time.Now()
 	return c.registerConfirmationCommands()
 }
 

@@ -70,18 +70,19 @@ type MediaRetry struct {
 	Delay    time.Duration `json:"delay"`
 }
 type MessageMetadata struct {
-	Attachment    *incomingAttachment        `json:"attachment,omitempty"`
-	Media         *event.MessageEventContent `json:"media,omitempty"`
-	Caption       bool                       `json:"caption,omitempty"`
-	Updated       time.Time                  `json:"updated,omitempty"`
-	Confirmation  string                     `json:"confirmation,omitempty"`
-	PollOptions   []string                   `json:"poll_options,omitempty"`
-	OptionPicker  string                     `json:"option_picker,omitempty"`
-	Answered      bool                       `json:"answered,omitempty"`
-	OutgoingMedia bool                       `json:"outgoing_media,omitempty"`
-	TextAnchor    bool                       `json:"text_anchor,omitempty"`
-	Revision      string                     `json:"revision"`
-	Thread        *chatgpt.ThreadStatus      `json:"thread,omitempty"`
+	Attachment        *incomingAttachment        `json:"attachment,omitempty"`
+	Media             *event.MessageEventContent `json:"media,omitempty"`
+	Caption           bool                       `json:"caption,omitempty"`
+	Updated           time.Time                  `json:"updated,omitempty"`
+	Confirmation      string                     `json:"confirmation,omitempty"`
+	ElicitationStatus string                     `json:"elicitation_status,omitempty"`
+	PollOptions       []string                   `json:"poll_options,omitempty"`
+	OptionPicker      string                     `json:"option_picker,omitempty"`
+	Answered          bool                       `json:"answered,omitempty"`
+	OutgoingMedia     bool                       `json:"outgoing_media,omitempty"`
+	TextAnchor        bool                       `json:"text_anchor,omitempty"`
+	Revision          string                     `json:"revision"`
+	Thread            *chatgpt.ThreadStatus      `json:"thread,omitempty"`
 }
 type Login struct {
 	connector *Connector

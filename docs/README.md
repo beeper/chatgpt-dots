@@ -28,9 +28,16 @@ bridge:
     async_events: false
     portal_event_buffer: 0
 backfill:
-    enabled: false
+    enabled: true
+    max_initial_messages: 32
+    max_catchup_messages: 32
+    unread_hours_threshold: 720
     queue:
-        enabled: false
+        enabled: true
+        manual: true
+        batch_size: 32
+        batch_delay: 5
+        max_batches: -1
 provisioning:
     debug_endpoints: false
 logging:

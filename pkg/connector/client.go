@@ -37,34 +37,40 @@ const (
 )
 
 type Client struct {
-	connector      *Connector
-	login          *bridgev2.UserLogin
-	meta           *LoginMetadata
-	lifecycle      sync.Mutex
-	sendMu         sync.Mutex
-	stateMu        sync.Mutex
-	mu             sync.RWMutex
-	api            *chatgpt.Client
-	runContext     context.Context
-	cancel         context.CancelFunc
-	done           chan struct{}
-	loggedOut      atomic.Bool
-	proxy          atomic.Pointer[proxyTransport]
-	threadMessages map[string]*threadMessage
-	signalWake     chan struct{}
-	rescan         atomic.Bool
-	recheck        atomic.Bool
-	refreshMu      sync.Mutex
-	refresh        map[string]map[string]bool
-	receipts       map[string]*receiptState
-	delivered      map[string][32]byte
-	deliveredOrder []string
-	selfAvatarFail string
-	profileStale   atomic.Bool
-	selfAvatarTime time.Time
-	failures       map[string]int
-	rescanAfter    map[string]string
-	unrecognized   map[string]bool
+	connector          *Connector
+	login              *bridgev2.UserLogin
+	meta               *LoginMetadata
+	lifecycle          sync.Mutex
+	sendMu             sync.Mutex
+	stateMu            sync.Mutex
+	mu                 sync.RWMutex
+	api                *chatgpt.Client
+	runContext         context.Context
+	cancel             context.CancelFunc
+	done               chan struct{}
+	loggedOut          atomic.Bool
+	proxy              atomic.Pointer[proxyTransport]
+	threadMessages     map[string]*threadMessage
+	signalWake         chan struct{}
+	rescan             atomic.Bool
+	recheck            atomic.Bool
+	refreshMu          sync.Mutex
+	refresh            map[string]map[string]bool
+	receipts           map[string]*receiptState
+	delivered          map[string][32]byte
+	deliveredOrder     []string
+	selfAvatarFail     string
+	profileStale       atomic.Bool
+	selfAvatarTime     time.Time
+	failures           map[string]int
+	rescanAfter        map[string]string
+	unrecognized       map[string]bool
+	historyMu          sync.Mutex
+	pickerAnswers      map[string]map[string]int
+	messageCache       map[string]map[string]chatgpt.Message
+	backfillMediaFails map[string]map[string]int
+	backfillCursors    map[string]*cursorHistory
+	connectedAt        time.Time
 }
 
 func (c *Client) Connect(ctx context.Context) {
@@ -223,6 +229,12 @@ func (c *Client) run(ctx context.Context) {
 	c.recheck.Store(true)
 	c.failures = make(map[string]int)
 	c.rescanAfter = make(map[string]string)
+	c.historyMu.Lock()
+	c.pickerAnswers = nil
+	c.messageCache = nil
+	c.backfillMediaFails = nil
+	c.backfillCursors = nil
+	c.historyMu.Unlock()
 	for _, watch := range c.threadMessages {
 		watch.NextRefresh = time.Time{}
 	}
@@ -273,6 +285,9 @@ func (c *Client) connectDot(ctx context.Context, api *chatgpt.Client, proxy *pro
 		if err == nil {
 			return true
 		}
+		c.mu.Lock()
+		c.api = nil
+		c.mu.Unlock()
 		next := delay
 		if errors.Is(err, errDotMissing) && recheck {
 			err = fmt.Errorf("%w: %w", errDotUnavailable, err)
@@ -297,8 +312,16 @@ func (c *Client) connectDot(ctx context.Context, api *chatgpt.Client, proxy *pro
 }
 func (c *Client) serve(ctx context.Context, api *chatgpt.Client, proxy *proxyTransport) bool {
 	c.mu.Lock()
-	c.api = api
+	if c.api == nil {
+		c.api = api
+		c.connectedAt = time.Now()
+	}
 	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.api = nil
+		c.mu.Unlock()
+	}()
 	streamCtx, stopStream := context.WithCancel(ctx)
 	streamDone := make(chan struct{})
 	go func() {
@@ -491,6 +514,15 @@ func (c *Client) verify(ctx context.Context, api *chatgpt.Client) error {
 		if err != nil {
 			return err
 		}
+		c.mu.Lock()
+		if c.api == nil {
+			c.api = api
+			c.connectedAt = time.Now()
+		}
+		c.mu.Unlock()
+		c.stateMu.Lock()
+		c.loggedOut.Store(false)
+		c.stateMu.Unlock()
 		info := c.chatInfo(state)
 		if portal.MXID == "" {
 			if err = portal.CreateMatrixRoom(ctx, c.login, info); err != nil {
@@ -501,7 +533,13 @@ func (c *Client) verify(ctx context.Context, api *chatgpt.Client) error {
 			c.requestSync(true)
 		} else {
 			info.Members = nil
-			portal.UpdateInfo(ctx, info, nil, nil, time.Time{})
+			if c.backfillEnabled() {
+				portal.UpdateInfo(ctx, info, c.login, nil, time.Time{})
+				c.resumeInterruptedBackfill(ctx, portal.PortalKey)
+				c.connector.bridge.WakeupBackfillQueue()
+			} else {
+				portal.UpdateInfo(ctx, info, nil, nil, time.Time{})
+			}
 		}
 	}
 	return nil
@@ -607,7 +645,7 @@ func (c *Client) GetUserID() networkid.UserID {
 func (c *Client) IsThisUser(_ context.Context, id networkid.UserID) bool { return id == c.GetUserID() }
 func (c *Client) chatInfo(s *RoomState) *bridgev2.ChatInfo {
 	dot := c.dotID(s)
-	return &bridgev2.ChatInfo{Name: ptr.Ptr(s.Profile.DisplayName()), Avatar: s.Avatar, Type: ptr.Ptr(database.RoomTypeDM), Members: &bridgev2.ChatMemberList{IsFull: true, TotalMemberCount: 2, OtherUserID: dot, Members: []bridgev2.ChatMember{{EventSender: bridgev2.EventSender{Sender: dot}, Membership: event.MembershipJoin, UserInfo: &bridgev2.UserInfo{Name: ptr.Ptr(s.Profile.DisplayName()), Avatar: s.Avatar, IsBot: ptr.Ptr(true)}}, {EventSender: bridgev2.EventSender{Sender: c.GetUserID(), SenderLogin: c.login.ID, IsFromMe: true}, Membership: event.MembershipJoin}}}}
+	return &bridgev2.ChatInfo{Name: ptr.Ptr(s.Profile.DisplayName()), Avatar: s.Avatar, Type: ptr.Ptr(database.RoomTypeDM), CanBackfill: true, Members: &bridgev2.ChatMemberList{IsFull: true, TotalMemberCount: 2, OtherUserID: dot, Members: []bridgev2.ChatMember{{EventSender: bridgev2.EventSender{Sender: dot}, Membership: event.MembershipJoin, UserInfo: &bridgev2.UserInfo{Name: ptr.Ptr(s.Profile.DisplayName()), Avatar: s.Avatar, IsBot: ptr.Ptr(true)}}, {EventSender: bridgev2.EventSender{Sender: c.GetUserID(), SenderLogin: c.login.ID, IsFromMe: true}, Membership: event.MembershipJoin}}}}
 }
 func (c *Client) GetChatInfo(_ context.Context, p *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
 	c.mu.RLock()
@@ -1059,8 +1097,16 @@ func (c *Client) giveUp(ctx context.Context, m chatgpt.Message, err error) bool 
 	return true
 }
 func (c *Client) deliver(ctx context.Context, state *RoomState, m chatgpt.Message) error {
+	var existing []*database.Message
+	var err error
 	if m.ID == state.Baseline || m.Created.Before(state.Linked) {
-		return nil
+		existing, err = c.connector.bridge.DB.Message.GetAllPartsByID(ctx, c.login.ID, networkid.MessageID(m.ID))
+		if err != nil {
+			return err
+		}
+		if len(existing) == 0 {
+			return nil
+		}
 	}
 	sender := bridgev2.EventSender{}
 	if m.Sender == state.DotMember {
@@ -1075,9 +1121,22 @@ func (c *Client) deliver(ctx context.Context, state *RoomState, m chatgpt.Messag
 			return err
 		}
 	}
-	existing, err := c.connector.bridge.DB.Message.GetAllPartsByID(ctx, c.login.ID, networkid.MessageID(m.ID))
-	if err != nil {
-		return err
+	if existing == nil {
+		existing, err = c.connector.bridge.DB.Message.GetAllPartsByID(ctx, c.login.ID, networkid.MessageID(m.ID))
+		if err != nil {
+			return err
+		}
+	}
+	if m.Sender == state.DotMember && m.Content.Elicitation != nil && (m.Content.Elicitation.Status == "" || m.Content.Elicitation.Status == "pending") {
+		def := m.Content.Elicitation.Definition()
+		for _, part := range existing {
+			if md, ok := part.Metadata.(*MessageMetadata); ok && md.Confirmation == def && md.ElicitationStatus != "" && len(md.PollOptions) == 0 {
+				copied := *m.Content.Elicitation
+				copied.Status = md.ElicitationStatus
+				m.Content.Elicitation = &copied
+				break
+			}
+		}
 	}
 	if incomingStale(m, existing) {
 		return c.clearPending(ctx, m.RequestID)
