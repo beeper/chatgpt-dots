@@ -65,10 +65,12 @@ type Client struct {
 	failures       map[string]int
 	rescanAfter    map[string]string
 	unrecognized   map[string]bool
-	historyMu      sync.Mutex
-	historyCache   map[string]*roomHistoryCache
-	pickerAnswers  map[string]map[string]int
-	messageCache   map[string]map[string]chatgpt.Message
+	historyMu          sync.Mutex
+	historyCache       map[string]*roomHistoryCache
+	pickerAnswers      map[string]map[string]int
+	messageCache       map[string]map[string]chatgpt.Message
+	backfillMediaFails map[string]int
+	connectedAt        time.Time
 }
 
 func (c *Client) Connect(ctx context.Context) {
@@ -231,6 +233,7 @@ func (c *Client) run(ctx context.Context) {
 	c.historyCache = nil
 	c.pickerAnswers = nil
 	c.messageCache = nil
+	c.backfillMediaFails = nil
 	c.historyMu.Unlock()
 	for _, watch := range c.threadMessages {
 		watch.NextRefresh = time.Time{}
@@ -307,7 +310,9 @@ func (c *Client) connectDot(ctx context.Context, api *chatgpt.Client, proxy *pro
 func (c *Client) serve(ctx context.Context, api *chatgpt.Client, proxy *proxyTransport) bool {
 	c.mu.Lock()
 	c.api = api
+	c.connectedAt = time.Now()
 	c.mu.Unlock()
+	c.ensureExistingRoomBackfill(ctx)
 	streamCtx, stopStream := context.WithCancel(ctx)
 	streamDone := make(chan struct{})
 	go func() {
@@ -367,6 +372,8 @@ func (c *Client) serve(ctx context.Context, api *chatgpt.Client, proxy *proxyTra
 		wake := c.nextWake(nextAvatarRefresh)
 		if err == nil && historyPending {
 			wake = time.Now().Add(historyPace)
+		} else if err == nil && pollNow {
+			wake = time.Now()
 		}
 		if err != nil && !onlyMediaRetries(err) {
 			if ctx.Err() != nil {
@@ -517,8 +524,13 @@ func (c *Client) verify(ctx context.Context, api *chatgpt.Client) error {
 			return err
 		}
 		info := c.chatInfo(state)
+		c.mu.RLock()
+		historyForward := state.HistoryForward
+		historyDone := state.HistoryDone
+		hasAPI := c.api != nil
+		c.mu.RUnlock()
 		if portal.MXID == "" {
-			if c.backfillEnabled() {
+			if c.forwardBackfillEnabled() && !historyDone {
 				c.mu.Lock()
 				if !state.HistoryForward && !state.HistoryDone {
 					state.HistoryForward = true
@@ -538,7 +550,7 @@ func (c *Client) verify(ctx context.Context, api *chatgpt.Client) error {
 			c.requestSync(true)
 		} else {
 			info.Members = nil
-			if c.backfillEnabled() && !state.HistoryForward {
+			if hasAPI && c.backfillEnabled() && !(c.forwardBackfillEnabled() && historyForward && !historyDone) {
 				portal.UpdateInfo(ctx, info, c.login, nil, time.Time{})
 				c.resumeInterruptedBackfill(ctx, portal.PortalKey)
 				c.connector.bridge.WakeupBackfillQueue()
@@ -1132,6 +1144,17 @@ func (c *Client) deliver(ctx context.Context, state *RoomState, m chatgpt.Messag
 			return err
 		}
 	}
+	if m.Sender == state.DotMember && m.Content.Elicitation != nil && (m.Content.Elicitation.Status == "" || m.Content.Elicitation.Status == "pending") {
+		def := m.Content.Elicitation.Definition()
+		for _, part := range existing {
+			if md, ok := part.Metadata.(*MessageMetadata); ok && md.Confirmation == def && md.ElicitationStatus != "" && len(md.PollOptions) == 0 {
+				copied := *m.Content.Elicitation
+				copied.Status = md.ElicitationStatus
+				m.Content.Elicitation = &copied
+				break
+			}
+		}
+	}
 	if incomingStale(m, existing) {
 		return c.clearPending(ctx, m.RequestID)
 	}
@@ -1340,11 +1363,13 @@ func (c *Client) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMe
 	state := c.meta.Rooms[string(msg.Portal.ID)]
 	prior, hadPrior := c.meta.Pending[requestID]
 	var searchFrom string
+	var historyPending bool
 	if state != nil {
 		searchFrom = state.Cursor
 		if len(state.Overlap) > 0 {
 			searchFrom = state.Overlap[0]
 		}
+		historyPending = c.forwardBackfillEnabled() && state.HistoryForward && !state.HistoryDone
 	}
 	c.mu.RUnlock()
 	certain := !hadPrior || prior.KnownUnsent
@@ -1361,7 +1386,7 @@ func (c *Client) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMe
 	if state == nil || msg.Portal.Receiver != c.login.ID {
 		return nil, relinkStatus(errors.New("refusing unverified Dot room"), certain)
 	}
-	if c.backfillEnabled() && state.HistoryForward && !state.HistoryDone {
+	if historyPending {
 		return nil, bridgev2.WrapErrorInStatus(errors.New("syncing Dot chat history")).
 			WithMessage("still syncing your Dot chat history, try again in a minute").
 			WithStatus(event.MessageStatusRetriable).

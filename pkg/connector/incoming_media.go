@@ -351,10 +351,14 @@ func (c *Client) convertIncomingMessage(ctx context.Context, state *RoomState, p
 	c.mu.RUnlock()
 	add := func(id networkid.PartID, content *event.MessageEventContent, thread *chatgpt.ThreadStatus, attachment *incomingAttachment, media *event.MessageEventContent) {
 		confirmation := ""
-		if m.Sender == state.DotMember {
+		elicitationStatus := ""
+		if m.Sender == state.DotMember && m.Content.Elicitation != nil {
 			confirmation = m.Content.Elicitation.Definition()
+			if m.Content.Elicitation.Status != "" && m.Content.Elicitation.Status != "pending" && len(answers) == 0 {
+				elicitationStatus = m.Content.Elicitation.Status
+			}
 		}
-		part := &bridgev2.ConvertedMessagePart{ID: id, Type: event.EventMessage, Content: content, DBMetadata: &MessageMetadata{Attachment: attachment, Media: media, Caption: attachment != nil && id == caption, Updated: m.Updated, Confirmation: confirmation, Revision: revisions[id], Thread: thread, TextAnchor: attachment == nil, OutgoingMedia: id == "" && outgoingMediaAnchor(existing)}}
+		part := &bridgev2.ConvertedMessagePart{ID: id, Type: event.EventMessage, Content: content, DBMetadata: &MessageMetadata{Attachment: attachment, Media: media, Caption: attachment != nil && id == caption, Updated: m.Updated, Confirmation: confirmation, ElicitationStatus: elicitationStatus, Revision: revisions[id], Thread: thread, TextAnchor: attachment == nil, OutgoingMedia: id == "" && outgoingMediaAnchor(existing)}}
 		if poll := polls[id]; poll != nil {
 			md := poll.Metadata.(*MessageMetadata)
 			part.Type, part.DontBridge = event.EventUnstablePollStart, true
@@ -422,15 +426,28 @@ func (c *Client) convertIncomingMessage(ctx context.Context, state *RoomState, p
 			if err != nil {
 				var unavailable *chatgpt.AttachmentUnavailableError
 				var storage *chatgpt.AttachmentStorageError
+				var httpErr *chatgpt.HTTPError
 				if ctx.Err() != nil {
 					return nil, err
 				}
-				if errors.As(err, &storage) {
+				if errors.As(err, &unavailable) {
+					content = &event.MessageEventContent{MsgType: event.MsgNotice, Body: "[ChatGPT attachment unavailable: " + unavailable.Reason + "]"}
+				} else if !resolveReply && ((errors.As(err, &storage) && (storage.NotReady || storage.Status == http.StatusForbidden || storage.Status == http.StatusBadRequest)) || (errors.As(err, &httpErr) && !httpErr.Challenge && (httpErr.Status == http.StatusForbidden || httpErr.Status == http.StatusBadRequest))) {
+					reason := err.Error()
+					if storage != nil {
+						reason = storage.Reason
+					}
+					if c.recordBackfillMediaFailure(m.ID+"\x00"+attachment.FileID) < maxMessageAttempts {
+						return nil, err
+					}
+					content = &event.MessageEventContent{MsgType: event.MsgNotice, Body: "[ChatGPT attachment unavailable: " + reason + "]"}
+				} else if errors.As(err, &storage) {
 					return nil, fmt.Errorf("%w: %w", bridgev2.ErrIgnoringRemoteEvent, err)
-				} else if !errors.As(err, &unavailable) {
+				} else {
 					return nil, err
 				}
-				content = &event.MessageEventContent{MsgType: event.MsgNotice, Body: "[ChatGPT attachment unavailable: " + unavailable.Reason + "]"}
+			} else if !resolveReply {
+				c.clearBackfillMediaFailure(m.ID + "\x00" + attachment.FileID)
 			}
 			if err == nil && media == nil {
 				cached := *content

@@ -23,7 +23,11 @@ type AttachmentUnavailableError struct{ Reason string }
 
 func (e *AttachmentUnavailableError) Error() string { return e.Reason }
 
-type AttachmentStorageError struct{ Reason string }
+type AttachmentStorageError struct {
+	Reason   string
+	Status   int
+	NotReady bool
+}
 
 func (e *AttachmentStorageError) Error() string { return e.Reason }
 
@@ -63,7 +67,7 @@ func (c *Client) DownloadAttachment(ctx context.Context, room, fileID string) (*
 		return nil, errors.New("attachment metadata identity mismatch")
 	}
 	if metadata.URL == "" {
-		return nil, &AttachmentStorageError{Reason: "ChatGPT attachment download is not ready"}
+		return nil, &AttachmentStorageError{Reason: "ChatGPT attachment download is not ready", NotReady: true}
 	}
 	u, err := url.Parse(metadata.URL)
 	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || u.Fragment != "" || !strings.HasSuffix(strings.ToLower(u.Hostname()), ".oaiusercontent.com") {
@@ -85,7 +89,7 @@ func (c *Client) DownloadAttachment(ctx context.Context, room, fileID string) (*
 		return nil, &AttachmentUnavailableError{Reason: "ChatGPT no longer provides this file"}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, &AttachmentStorageError{Reason: fmt.Sprintf("attachment storage denied the download (HTTP %d)", resp.StatusCode)}
+		return nil, &AttachmentStorageError{Reason: fmt.Sprintf("attachment storage denied the download (HTTP %d)", resp.StatusCode), Status: resp.StatusCode}
 	}
 	if resp.ContentLength > MaxDownloadSize {
 		return nil, &AttachmentUnavailableError{Reason: "file exceeds the bridge-local 20 MiB limit"}
