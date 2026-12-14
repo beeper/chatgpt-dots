@@ -558,15 +558,24 @@ func (c *Client) LoadLatest(ctx context.Context, r *Room) error {
 	return nil
 }
 func (c *Client) Messages(ctx context.Context, room, after string) (*Page, error) {
+	return c.messagesPage(ctx, room, "after", after, 32)
+}
+func (c *Client) MessagesBefore(ctx context.Context, room, before string, limit int) (*Page, error) {
+	return c.messagesPage(ctx, room, "before", before, limit)
+}
+func (c *Client) messagesPage(ctx context.Context, room, cursorKey, cursor string, limit int) (*Page, error) {
 	c.mu.RLock()
 	verified := c.rooms[room]
 	c.mu.RUnlock()
 	if !verified {
 		return nil, errors.New("refusing unverified Dot room")
 	}
-	query := url.Values{"limit": {"32"}}
-	if after != "" {
-		query.Set("after", after)
+	if limit <= 0 || limit > 32 {
+		limit = 32
+	}
+	query := url.Values{"limit": {strconv.Itoa(limit)}}
+	if cursor != "" {
+		query.Set(cursorKey, cursor)
 	}
 	var page Page
 	err := c.do(ctx, "GET", "/messaging/rooms/"+url.PathEscape(room)+"/messages?"+query.Encode(), nil, &page)

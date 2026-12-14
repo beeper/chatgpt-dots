@@ -48,17 +48,22 @@ type PendingSend struct {
 	Attempted   time.Time  `json:"attempted,omitzero"`
 }
 type RoomState struct {
-	Avatar      *bridgev2.Avatar      `json:"-"`
-	Profile     chatgpt.Profile       `json:"profile"`
-	DotMember   string                `json:"dot_member"`
-	HumanMember string                `json:"human_member"`
-	HumanName   string                `json:"human_name,omitempty"`
-	HumanRead   time.Time             `json:"human_read"`
-	Linked      time.Time             `json:"linked"`
-	Baseline    string                `json:"baseline"`
-	Cursor      string                `json:"cursor"`
-	Overlap     []string              `json:"overlap"`
-	Media       map[string]MediaRetry `json:"media,omitempty"`
+	Avatar            *bridgev2.Avatar      `json:"-"`
+	Profile           chatgpt.Profile       `json:"profile"`
+	DotMember         string                `json:"dot_member"`
+	HumanMember       string                `json:"human_member"`
+	HumanName         string                `json:"human_name,omitempty"`
+	HumanRead         time.Time             `json:"human_read"`
+	Linked            time.Time             `json:"linked"`
+	Baseline          string                `json:"baseline"`
+	Cursor            string                `json:"cursor"`
+	Overlap           []string              `json:"overlap"`
+	Media             map[string]MediaRetry `json:"media,omitempty"`
+	HistoryForward    bool                  `json:"history_forward,omitempty"`
+	HistoryDone       bool                  `json:"history_done,omitempty"`
+	HistoryScanBefore string                `json:"history_scan_before,omitempty"`
+	HistoryOldestID   string                `json:"history_oldest_id,omitempty"`
+	HistoryCursor     string                `json:"history_cursor,omitempty"`
 
 	avatarFailed time.Time
 }

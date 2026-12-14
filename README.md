@@ -19,10 +19,11 @@ protocol can interrupt the connection.
 - Incoming typing indicators.
 - Read receipts in both directions, including chats read in ChatGPT.
 - Separate Dot and account avatars, account profile refresh and session renewal.
+- Full Dot chat history backfill from the first message when backfill is enabled.
 - Recovery of messages received after linking, including across restarts.
 
 The bridge connects one existing primary Dot in a personal account. It does not
-import regular ChatGPT conversations or pre-link history. Groups, creating Dots,
+import regular ChatGPT conversations. Groups, creating Dots,
 voice notes and sending typing are
 not supported. Some native message formats remain unsupported. See the
 [setup guide](docs/README.md) to run a standalone instance.

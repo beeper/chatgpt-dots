@@ -302,6 +302,10 @@ func incomingSaved(m chatgpt.Message, existing []*database.Message) bool {
 }
 
 func (c *Client) convertIncoming(ctx context.Context, state *RoomState, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, m chatgpt.Message, existing []*database.Message) (*bridgev2.ConvertedMessage, error) {
+	return c.convertIncomingMessage(ctx, state, portal, intent, m, existing, true)
+}
+
+func (c *Client) convertIncomingMessage(ctx context.Context, state *RoomState, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, m chatgpt.Message, existing []*database.Message, resolveReply bool) (*bridgev2.ConvertedMessage, error) {
 	revisions := incomingRevisions(m, existing)
 	current := make(map[networkid.PartID]bool)
 	for _, old := range existing {
@@ -311,13 +315,13 @@ func (c *Client) convertIncoming(ctx context.Context, state *RoomState, portal *
 	}
 	result := &bridgev2.ConvertedMessage{}
 	nativeReply(m, result, existing)
-	if existing == nil && result.ReplyTo != nil {
+	if resolveReply && existing == nil && result.ReplyTo != nil {
 		var err error
 		if result.ThreadRoot, err = c.replyTargetThread(ctx, state, result.ReplyTo.MessageID); err != nil {
 			return nil, err
 		}
 	}
-	if existing == nil && m.Sender == state.DotMember && result.ReplyTo != nil {
+	if resolveReply && existing == nil && m.Sender == state.DotMember && result.ReplyTo != nil {
 		result.ReplyTo.MessageID = c.answeredPickerReplyTarget(ctx, state, result.ReplyTo.MessageID)
 	}
 	polls := make(map[networkid.PartID]*database.Message)

@@ -30,13 +30,16 @@ connect and every 30 minutes.
 
 ## Messages and recovery
 
-Linking records a baseline without importing earlier history. REST polling
-fetches new messages and rechecks recent ones every 3 seconds, or every 30
-seconds while the native WebSocket is connected. A full scan of post-link
-history runs on connect and every 30 minutes, so edits and reactions on older
-messages can take that long to appear. Normal polls skip unchanged recent
-messages. Full scans reconcile every post-link message, including task cards
-whose status can change without changing their attachment message.
+When backfill is enabled, new logins discover the oldest message in the Dot chat
+and stream history chronologically forward in 32-message batches (starting with a
+single-message initial batch) so every historical message enters `/sync` and
+local client search with zero notifications or unread counts. Existing logins
+backfill pre-link history once through the BridgeV2 backward backfill queue
+without recreating the room. REST polling fetches new messages and rechecks
+recent ones every 3 seconds, or every 30 seconds while the native WebSocket is
+connected. Normal polls skip unchanged recent messages, and targeted refreshes
+update already-bridged messages (including pre-link messages) when edits or
+reactions arrive.
 
 Native message IDs and stable attachment-part IDs map to Matrix events.
 Delivery is synchronous, with checkpoints saved after all parts are persisted.

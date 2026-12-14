@@ -65,6 +65,10 @@ type Client struct {
 	failures       map[string]int
 	rescanAfter    map[string]string
 	unrecognized   map[string]bool
+	historyMu      sync.Mutex
+	historyCache   map[string]*roomHistoryCache
+	pickerAnswers  map[string]map[string]int
+	messageCache   map[string]map[string]chatgpt.Message
 }
 
 func (c *Client) Connect(ctx context.Context) {
@@ -223,6 +227,11 @@ func (c *Client) run(ctx context.Context) {
 	c.recheck.Store(true)
 	c.failures = make(map[string]int)
 	c.rescanAfter = make(map[string]string)
+	c.historyMu.Lock()
+	c.historyCache = nil
+	c.pickerAnswers = nil
+	c.messageCache = nil
+	c.historyMu.Unlock()
 	for _, watch := range c.threadMessages {
 		watch.NextRefresh = time.Time{}
 	}
@@ -311,11 +320,24 @@ func (c *Client) serve(ctx context.Context, api *chatgpt.Client, proxy *proxyTra
 	pollNow := true
 	for ctx.Err() == nil {
 		var err error
-		if pollNow || c.mediaRetryDue() || !time.Now().Before(c.uncertainSendDeadline()) {
+		var historyPace time.Duration
+		historyPending := c.hasPendingForwardHistory()
+		if historyPending {
+			if c.login.BridgeState.GetPrevUnsent().StateEvent != status.StateConnected {
+				c.sendState(status.BridgeState{StateEvent: status.StateConnected})
+			}
+			historyPace, err = c.advanceForwardHistory(ctx, api)
+			historyPending = c.hasPendingForwardHistory()
+			if !historyPending && err == nil {
+				pollNow = true
+			}
+		} else if pollNow || c.mediaRetryDue() || !time.Now().Before(c.uncertainSendDeadline()) {
 			pollNow = false
 			err = c.poll(ctx, api)
 		}
-		err = errors.Join(err, c.refreshThreads(ctx, api))
+		if !historyPending {
+			err = errors.Join(err, c.refreshThreads(ctx, api))
+		}
 		if !time.Now().Before(nextAvatarRefresh) {
 			nextAvatarRefresh = time.Now().Add(avatarRefreshInterval)
 			if profileErr := c.verify(ctx, api); errors.Is(profileErr, errDotUnavailable) || errors.Is(profileErr, errDotMissing) {
@@ -343,6 +365,9 @@ func (c *Client) serve(ctx context.Context, api *chatgpt.Client, proxy *proxyTra
 			}
 		}
 		wake := c.nextWake(nextAvatarRefresh)
+		if err == nil && historyPending {
+			wake = time.Now().Add(historyPace)
+		}
 		if err != nil && !onlyMediaRetries(err) {
 			if ctx.Err() != nil {
 				return false
@@ -493,6 +518,18 @@ func (c *Client) verify(ctx context.Context, api *chatgpt.Client) error {
 		}
 		info := c.chatInfo(state)
 		if portal.MXID == "" {
+			if c.backfillEnabled() {
+				c.mu.Lock()
+				if !state.HistoryForward && !state.HistoryDone {
+					state.HistoryForward = true
+					err = c.login.Save(ctx)
+				}
+				c.mu.Unlock()
+				if err != nil {
+					return err
+				}
+				continue
+			}
 			if err = portal.CreateMatrixRoom(ctx, c.login, info); err != nil {
 				return err
 			}
@@ -501,7 +538,13 @@ func (c *Client) verify(ctx context.Context, api *chatgpt.Client) error {
 			c.requestSync(true)
 		} else {
 			info.Members = nil
-			portal.UpdateInfo(ctx, info, nil, nil, time.Time{})
+			if c.backfillEnabled() && !state.HistoryForward {
+				portal.UpdateInfo(ctx, info, c.login, nil, time.Time{})
+				c.resumeInterruptedBackfill(ctx, portal.PortalKey)
+				c.connector.bridge.WakeupBackfillQueue()
+			} else {
+				portal.UpdateInfo(ctx, info, nil, nil, time.Time{})
+			}
 		}
 	}
 	return nil
@@ -607,7 +650,7 @@ func (c *Client) GetUserID() networkid.UserID {
 func (c *Client) IsThisUser(_ context.Context, id networkid.UserID) bool { return id == c.GetUserID() }
 func (c *Client) chatInfo(s *RoomState) *bridgev2.ChatInfo {
 	dot := c.dotID(s)
-	return &bridgev2.ChatInfo{Name: ptr.Ptr(s.Profile.DisplayName()), Avatar: s.Avatar, Type: ptr.Ptr(database.RoomTypeDM), Members: &bridgev2.ChatMemberList{IsFull: true, TotalMemberCount: 2, OtherUserID: dot, Members: []bridgev2.ChatMember{{EventSender: bridgev2.EventSender{Sender: dot}, Membership: event.MembershipJoin, UserInfo: &bridgev2.UserInfo{Name: ptr.Ptr(s.Profile.DisplayName()), Avatar: s.Avatar, IsBot: ptr.Ptr(true)}}, {EventSender: bridgev2.EventSender{Sender: c.GetUserID(), SenderLogin: c.login.ID, IsFromMe: true}, Membership: event.MembershipJoin}}}}
+	return &bridgev2.ChatInfo{Name: ptr.Ptr(s.Profile.DisplayName()), Avatar: s.Avatar, Type: ptr.Ptr(database.RoomTypeDM), CanBackfill: true, Members: &bridgev2.ChatMemberList{IsFull: true, TotalMemberCount: 2, OtherUserID: dot, Members: []bridgev2.ChatMember{{EventSender: bridgev2.EventSender{Sender: dot}, Membership: event.MembershipJoin, UserInfo: &bridgev2.UserInfo{Name: ptr.Ptr(s.Profile.DisplayName()), Avatar: s.Avatar, IsBot: ptr.Ptr(true)}}, {EventSender: bridgev2.EventSender{Sender: c.GetUserID(), SenderLogin: c.login.ID, IsFromMe: true}, Membership: event.MembershipJoin}}}}
 }
 func (c *Client) GetChatInfo(_ context.Context, p *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
 	c.mu.RLock()
@@ -1059,8 +1102,16 @@ func (c *Client) giveUp(ctx context.Context, m chatgpt.Message, err error) bool 
 	return true
 }
 func (c *Client) deliver(ctx context.Context, state *RoomState, m chatgpt.Message) error {
+	var existing []*database.Message
+	var err error
 	if m.ID == state.Baseline || m.Created.Before(state.Linked) {
-		return nil
+		existing, err = c.connector.bridge.DB.Message.GetAllPartsByID(ctx, c.login.ID, networkid.MessageID(m.ID))
+		if err != nil {
+			return err
+		}
+		if len(existing) == 0 {
+			return nil
+		}
 	}
 	sender := bridgev2.EventSender{}
 	if m.Sender == state.DotMember {
@@ -1075,9 +1126,11 @@ func (c *Client) deliver(ctx context.Context, state *RoomState, m chatgpt.Messag
 			return err
 		}
 	}
-	existing, err := c.connector.bridge.DB.Message.GetAllPartsByID(ctx, c.login.ID, networkid.MessageID(m.ID))
-	if err != nil {
-		return err
+	if existing == nil {
+		existing, err = c.connector.bridge.DB.Message.GetAllPartsByID(ctx, c.login.ID, networkid.MessageID(m.ID))
+		if err != nil {
+			return err
+		}
 	}
 	if incomingStale(m, existing) {
 		return c.clearPending(ctx, m.RequestID)
@@ -1307,6 +1360,13 @@ func (c *Client) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMe
 	defer stop()
 	if state == nil || msg.Portal.Receiver != c.login.ID {
 		return nil, relinkStatus(errors.New("refusing unverified Dot room"), certain)
+	}
+	if c.backfillEnabled() && state.HistoryForward && !state.HistoryDone {
+		return nil, bridgev2.WrapErrorInStatus(errors.New("syncing Dot chat history")).
+			WithMessage("still syncing your Dot chat history, try again in a minute").
+			WithStatus(event.MessageStatusRetriable).
+			WithIsCertain(certain).
+			WithSendNotice(true)
 	}
 	room, err := api.Verify(ctx, state.Profile)
 	if err != nil {
