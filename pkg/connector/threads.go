@@ -151,7 +151,7 @@ func incomingRevisions(m chatgpt.Message, existing []*database.Message) map[netw
 		}
 	}
 	if len(attachments) == 0 {
-		if m.Content.Text != "" || m.Content.Elicitation != nil {
+		if hasMessageBody(m) {
 			result[textPartID(m, existing)] = textRevision(m, revision(m))
 		}
 		return result
