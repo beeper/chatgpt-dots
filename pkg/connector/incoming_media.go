@@ -96,6 +96,32 @@ func messageAttachments(m chatgpt.Message) []incomingAttachment {
 	return result
 }
 
+const browserActivityNotice = "This browser card needs the ChatGPT interface: https://chatgpt.com/dots/home"
+
+func hasBrowserActivity(m chatgpt.Message) bool {
+	raw, ok := m.Metadata["browser_activity"]
+	if !ok {
+		return false
+	}
+	switch strings.TrimSpace(string(raw)) {
+	case "", "null", "false", `""`, "0", "[]":
+		return false
+	default:
+		return true
+	}
+}
+
+func hasMessageBody(m chatgpt.Message) bool {
+	return m.Content.Text != "" || m.Content.Elicitation != nil || hasBrowserActivity(m)
+}
+
+func renderIncomingText(m chatgpt.Message, text string) *event.MessageEventContent {
+	if text == "" && m.Content.Elicitation == nil && hasBrowserActivity(m) {
+		return &event.MessageEventContent{MsgType: event.MsgNotice, Body: browserActivityNotice}
+	}
+	return renderText(text)
+}
+
 func (c *Client) warnUnrecognized(m chatgpt.Message, existing []*database.Message) {
 	var unrecognized []string
 	for _, key := range m.Content.Unknown {
@@ -104,7 +130,7 @@ func (c *Client) warnUnrecognized(m chatgpt.Message, existing []*database.Messag
 	unknownMetadata := map[string]json.RawMessage{}
 	for key, value := range m.Metadata {
 		switch key {
-		case "turn_trigger", "elicitation_delivery", "elicitation_delivery_route", "approval_ref", "option_picker":
+		case "turn_trigger", "elicitation_delivery", "elicitation_delivery_route", "approval_ref", "option_picker", "browser_activity", "browser_activity_moved_from":
 		default:
 			unknownMetadata[key] = value
 		}
@@ -123,7 +149,7 @@ func (c *Client) warnUnrecognized(m chatgpt.Message, existing []*database.Messag
 		}
 		unrecognized = append(unrecognized, "attachment."+kind+"("+strings.Join(shape.Keys(fields), ",")+")")
 	}
-	if m.Deleted == nil && m.Content.Text == "" && m.Content.Elicitation == nil && len(mappedAttachments(m, existing)) == 0 {
+	if m.Deleted == nil && !hasMessageBody(m) && len(mappedAttachments(m, existing)) == 0 {
 		unrecognized = append(unrecognized, "no_content")
 	}
 	c.mu.Lock()
@@ -198,7 +224,7 @@ func mappedAttachments(m chatgpt.Message, existing []*database.Message) []incomi
 
 func captionPart(m chatgpt.Message, attachments []incomingAttachment, existing []*database.Message) networkid.PartID {
 	for _, part := range existing {
-		if md, ok := part.Metadata.(*MessageMetadata); ok && md.TextAnchor && (m.Content.Text != "" || m.Content.Elicitation != nil) {
+		if md, ok := part.Metadata.(*MessageMetadata); ok && md.TextAnchor && hasMessageBody(m) {
 			return part.PartID
 		}
 	}
@@ -250,7 +276,7 @@ func expectedIncomingParts(m chatgpt.Message, existing []*database.Message) map[
 		return parts
 	}
 	if len(attachments) == 0 {
-		if m.Content.Text != "" || m.Content.Elicitation != nil {
+		if hasMessageBody(m) {
 			parts[textPartID(m, existing)] = true
 		}
 	} else {
@@ -346,7 +372,7 @@ func (c *Client) convertIncomingMessage(ctx context.Context, api *chatgpt.Client
 	}
 	attachments := mappedAttachments(m, existing)
 	caption := captionPart(m, attachments, existing)
-	if m.Deleted != nil || (m.Content.Text == "" && m.Content.Elicitation == nil && len(attachments) == 0) {
+	if m.Deleted != nil || (!hasMessageBody(m) && len(attachments) == 0) {
 		return result, nil
 	}
 	add := func(id networkid.PartID, content *event.MessageEventContent, thread *chatgpt.ThreadStatus, attachment *incomingAttachment, media *event.MessageEventContent) {
@@ -380,7 +406,7 @@ func (c *Client) convertIncomingMessage(ctx context.Context, api *chatgpt.Client
 	if len(attachments) == 0 {
 		partID := textPartID(m, existing)
 		if !current[partID] {
-			content := renderText(text)
+			content := renderIncomingText(m, text)
 			if polls[partID] == nil && len(answers) == 0 {
 				content.BeeperLinkPreviews = c.linkPreviews(ctx, api, portal, intent, m)
 			}
@@ -391,7 +417,7 @@ func (c *Client) convertIncomingMessage(ctx context.Context, api *chatgpt.Client
 	if !current[caption] {
 		for _, old := range existing {
 			if md, ok := old.Metadata.(*MessageMetadata); ok && md.TextAnchor && old.PartID == caption {
-				content := renderText(text)
+				content := renderIncomingText(m, text)
 				if polls[caption] == nil {
 					content.BeeperLinkPreviews = c.linkPreviews(ctx, api, portal, intent, m)
 				}

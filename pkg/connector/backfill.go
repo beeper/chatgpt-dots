@@ -845,7 +845,7 @@ func isBridgeableHistoryMessage(state *RoomState, m chatgpt.Message) bool {
 	if m.Sender != state.DotMember && m.Sender != state.HumanMember {
 		return false
 	}
-	return m.Content.Text != "" || m.Content.Elicitation != nil || len(mappedAttachments(m, nil)) > 0
+	return hasMessageBody(m) || len(mappedAttachments(m, nil)) > 0
 }
 
 func shouldAbortBackfillOnError(ctx context.Context, err error) bool {

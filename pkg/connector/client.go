@@ -727,6 +727,9 @@ func messageRevision(m chatgpt.Message, includeUpdateTime bool) string {
 		options, _ := json.Marshal(picker.Options)
 		encoded = append(append(encoded, '\x00'), options...)
 	}
+	if m.Content.Text == "" && m.Content.Elicitation == nil && len(attachments) == 0 && hasBrowserActivity(m) {
+		encoded = append(encoded, "\x00browser_activity"...)
+	}
 	updated := ""
 	if includeUpdateTime {
 		updated = m.Updated.Format(time.RFC3339Nano)
