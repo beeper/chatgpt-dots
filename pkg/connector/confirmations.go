@@ -136,10 +136,15 @@ func confirmationPoll(question string, answers []pollAnswer) map[string]any {
 	for i, answer := range answers {
 		options[i] = map[string]any{"id": answer.ID, "org.matrix.msc1767.text": answer.Label}
 	}
+	rendered := renderText(question)
+	questionContent := map[string]any{"org.matrix.msc1767.text": rendered.Body}
+	if rendered.Format == event.FormatHTML && strings.Contains(rendered.FormattedBody, "<") && len(rendered.FormattedBody) <= maxPollQuestionBytes*2 {
+		questionContent["org.matrix.msc1767.html"] = rendered.FormattedBody
+	}
 	return map[string]any{"org.matrix.msc3381.poll.start": map[string]any{
 		"kind":           "org.matrix.msc3381.poll.disclosed",
 		"max_selections": 1,
-		"question":       map[string]any{"org.matrix.msc1767.text": question},
+		"question":       questionContent,
 		"answers":        options,
 	}}
 }
