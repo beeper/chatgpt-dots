@@ -34,17 +34,7 @@ const confirmationRenderingVersion = 3
 var confirmationPersistence = map[string]string{"accept-conversation": "session", "accept-always": "always"}
 
 func confirmationQuestion(m chatgpt.Message) string {
-	text, summary := m.Content.Text, m.Content.Elicitation.Summary()
-	t, s := strings.TrimSpace(text), strings.TrimSpace(summary)
-	switch {
-	case s == "":
-		return text
-	case t == "", s == t, strings.HasPrefix(s, t+"\n"), strings.HasPrefix(s, t+"\r\n"):
-		return s
-	case strings.HasPrefix(t, s+"\n"), strings.HasPrefix(t, s+"\r\n"):
-		return text
-	}
-	return text + "\n\n" + s
+	return m.Content.Elicitation.SummaryWith(m.Content.Text)
 }
 
 func confirmationText(m chatgpt.Message, prefix string) string {
