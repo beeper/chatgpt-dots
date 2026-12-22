@@ -302,12 +302,13 @@ func (e *Elicitation) SummaryWith(text string) string {
 					value = string(runes[:500]) + "…"
 				}
 				if trimmed := strings.TrimSpace(value); trimmed != "" {
-					line := trimmed
 					if name := strings.TrimSpace(param.Name); name != "" {
-						line = name + ": " + trimmed
-					}
-					if !strings.Contains(joined, line) {
-						add(line)
+						if line := name + ": " + trimmed; !strings.Contains(joined, line) {
+							add(line)
+							joined = strings.Join(parts, "\n\n")
+						}
+					} else if !slices.Contains(strings.Split(joined, "\n"), trimmed) {
+						add(trimmed)
 						joined = strings.Join(parts, "\n\n")
 					}
 				}
