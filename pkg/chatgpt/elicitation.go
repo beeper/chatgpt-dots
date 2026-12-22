@@ -226,10 +226,30 @@ func (e *Elicitation) ToolApproval() ([]string, bool) {
 }
 
 func (e *Elicitation) Summary() string {
+	return e.SummaryWith("")
+}
+
+func (e *Elicitation) SummaryWith(text string) string {
 	if e == nil {
-		return ""
+		return text
 	}
-	text := e.Params.Message
+	var parts []string
+	add := func(part string) {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	t, msg := strings.TrimSpace(text), strings.TrimSpace(e.Params.Message)
+	switch {
+	case strings.Contains(msg, t):
+		add(msg)
+	case strings.Contains(t, msg):
+		add(t)
+	default:
+		add(t)
+		add(msg)
+	}
+	joined := strings.Join(parts, "\n\n")
 	var meta struct {
 		Reason       string          `json:"reason"`
 		Confirmation json.RawMessage `json:"openai/confirmation"`
@@ -250,12 +270,18 @@ func (e *Elicitation) Summary() string {
 	}
 	if json.Unmarshal(e.Params.Meta, &meta) == nil {
 		_ = json.Unmarshal(meta.Confirmation, &confirmation)
-		if strings.TrimSpace(meta.Reason) != "" && !strings.Contains(text, meta.Reason) {
-			text += "\n\n" + meta.Reason
+		if reason := strings.TrimSpace(meta.Reason); reason != "" && !strings.Contains(joined, reason) {
+			add(reason)
+			joined = strings.Join(parts, "\n\n")
 		}
 		for _, field := range confirmation.Presentation.Fields {
-			if strings.TrimSpace(field.Value) != "" && !strings.Contains(text, field.Value) {
-				text += "\n\n" + field.Label + " " + field.Value
+			if val := strings.TrimSpace(field.Value); val != "" && !strings.Contains(joined, val) {
+				if label := strings.TrimSpace(field.Label); label != "" {
+					add(label + " " + val)
+				} else {
+					add(val)
+				}
+				joined = strings.Join(parts, "\n\n")
 			}
 		}
 		if _, ok := e.ToolApproval(); ok {
@@ -275,13 +301,17 @@ func (e *Elicitation) Summary() string {
 				if runes := []rune(value); len(runes) > 500 {
 					value = string(runes[:500]) + "…"
 				}
-				if strings.TrimSpace(value) != "" {
-					text += "\n\n" + param.Name + ": " + value
+				if trimmed := strings.TrimSpace(value); trimmed != "" {
+					if name := strings.TrimSpace(param.Name); name != "" {
+						add(name + ": " + trimmed)
+					} else {
+						add(trimmed)
+					}
 				}
 			}
 		}
 	}
-	return text
+	return strings.Join(parts, "\n\n")
 }
 
 // Definition excludes runtime status so resolving a request does not change its identity.
