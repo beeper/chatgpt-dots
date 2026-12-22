@@ -130,7 +130,7 @@ func (c *Client) warnUnrecognized(m chatgpt.Message, existing []*database.Messag
 	unknownMetadata := map[string]json.RawMessage{}
 	for key, value := range m.Metadata {
 		switch key {
-		case "turn_trigger", "elicitation_delivery", "elicitation_delivery_route", "approval_ref", "option_picker", "browser_activity", "browser_activity_moved_from":
+		case "turn_trigger", "elicitation_delivery", "elicitation_delivery_route", "elicitation_routing_method", "plugin_approval_caption", "approval_ref", "option_picker", "browser_activity", "browser_activity_moved_from":
 		default:
 			unknownMetadata[key] = value
 		}
