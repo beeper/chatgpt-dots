@@ -19,7 +19,22 @@ import (
 
 const MaxDownloadSize = 20 << 20
 
-type AttachmentUnavailableError struct{ Reason string }
+var (
+	errDownloadTooLarge    = errors.New("file exceeds the bridge-local 20 MiB limit")
+	errDownloadInterrupted = errors.New("attachment download interrupted")
+)
+
+type rawDownload struct {
+	limit int64
+	data  []byte
+}
+
+type AttachmentUnavailableError struct {
+	Reason     string
+	Host       string
+	PathPrefix string
+	Status     int
+}
 
 func (e *AttachmentUnavailableError) Error() string { return e.Reason }
 
@@ -39,6 +54,35 @@ type FileData struct {
 	Height int
 }
 
+func chatgptPathPrefix(u *url.URL) string {
+	if u == nil || strings.ToLower(u.Hostname()) != "chatgpt.com" {
+		return ""
+	}
+	var segments []string
+	for segment := range strings.SplitSeq(u.Path, "/") {
+		if segment == "" {
+			continue
+		}
+		segments = append(segments, segment)
+		if len(segments) == 1 && segment != "backend-api" && segment != "api" {
+			break
+		}
+		if len(segments) == 2 {
+			break
+		}
+	}
+	if len(segments) == 0 {
+		return "/"
+	}
+	return "/" + strings.Join(segments, "/")
+}
+
+func isEstuaryContentURL(u *url.URL) bool {
+	return strings.ToLower(u.Hostname()) == "chatgpt.com" &&
+		u.RawPath == "" &&
+		(u.Path == "/backend-api/estuary/content" || u.Path == "/backend-api/estuary/content/")
+}
+
 func (c *Client) DownloadAttachment(ctx context.Context, room, fileID string) (*FileData, error) {
 	c.mu.RLock()
 	verified := c.rooms[room]
@@ -55,8 +99,8 @@ func (c *Client) DownloadAttachment(ctx context.Context, room, fileID string) (*
 	}
 	if err := c.do(ctx, "GET", "/messaging/rooms/"+url.PathEscape(room)+"/files/"+url.PathEscape(fileID), nil, &metadata); err != nil {
 		var httpErr *HTTPError
-		if errors.As(err, &httpErr) && (httpErr.Status == http.StatusNotFound || httpErr.Status == http.StatusGone) {
-			return nil, &AttachmentUnavailableError{Reason: "ChatGPT no longer provides this file"}
+		if errors.As(err, &httpErr) && httpErr.Path != "/api/auth/session" && (httpErr.Status == http.StatusNotFound || httpErr.Status == http.StatusGone) {
+			return nil, &AttachmentUnavailableError{Reason: "ChatGPT no longer provides this file", Host: "chatgpt.com", PathPrefix: "/backend-api/messaging", Status: httpErr.Status}
 		}
 		if errors.Is(err, ErrTransport) || errors.As(err, &httpErr) && (httpErr.Status >= 500 || httpErr.Status == http.StatusTooManyRequests) {
 			return nil, &AttachmentStorageError{Reason: "attachment lookup failed: " + err.Error()}
@@ -70,36 +114,89 @@ func (c *Client) DownloadAttachment(ctx context.Context, room, fileID string) (*
 		return nil, &AttachmentStorageError{Reason: "ChatGPT attachment download is not ready", NotReady: true}
 	}
 	u, err := url.Parse(metadata.URL)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || u.Fragment != "" || !strings.HasSuffix(strings.ToLower(u.Hostname()), ".oaiusercontent.com") {
-		return nil, &AttachmentUnavailableError{Reason: "unsupported attachment storage origin"}
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || u.Fragment != "" {
+		var host, prefix string
+		if u != nil {
+			host, prefix = u.Hostname(), chatgptPathPrefix(u)
+		}
+		return nil, &AttachmentUnavailableError{Reason: "unsupported attachment storage origin", Host: host, PathPrefix: prefix}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, errors.New("invalid attachment download request")
-	}
-	req.Header.Set("User-Agent", "BeeperDotsBridge/0.1")
-	storage := *c.http
-	storage.Timeout = 0
-	resp, err := storage.Do(req)
-	if err != nil {
-		return nil, &AttachmentStorageError{Reason: "attachment storage download failed"}
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-		return nil, &AttachmentUnavailableError{Reason: "ChatGPT no longer provides this file"}
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, &AttachmentStorageError{Reason: fmt.Sprintf("attachment storage denied the download (HTTP %d)", resp.StatusCode), Status: resp.StatusCode}
-	}
-	if resp.ContentLength > MaxDownloadSize {
-		return nil, &AttachmentUnavailableError{Reason: "file exceeds the bridge-local 20 MiB limit"}
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxDownloadSize+1))
-	if err != nil {
-		return nil, &AttachmentStorageError{Reason: "attachment download interrupted"}
-	}
-	if len(data) > MaxDownloadSize {
-		return nil, &AttachmentUnavailableError{Reason: "file exceeds the bridge-local 20 MiB limit"}
+	host := strings.ToLower(u.Hostname())
+	var data []byte
+	switch {
+	case isEstuaryContentURL(u):
+		apiPath := strings.TrimPrefix(u.Path, "/backend-api")
+		if u.RawQuery != "" {
+			apiPath += "?" + u.RawQuery
+		}
+		dl := rawDownload{limit: MaxDownloadSize}
+		if err = c.do(ctx, http.MethodGet, apiPath, nil, &dl); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if errors.Is(err, errDownloadTooLarge) {
+				return nil, &AttachmentUnavailableError{Reason: errDownloadTooLarge.Error(), Host: host, PathPrefix: "/backend-api/estuary"}
+			}
+			if errors.Is(err, errDownloadInterrupted) {
+				return nil, &AttachmentStorageError{Reason: errDownloadInterrupted.Error()}
+			}
+			var httpErr *HTTPError
+			if errors.As(err, &httpErr) {
+				if httpErr.Path == "/api/auth/session" {
+					return nil, err
+				}
+				if httpErr.Status == http.StatusNotFound || httpErr.Status == http.StatusGone {
+					return nil, &AttachmentUnavailableError{Reason: "ChatGPT no longer provides this file", Host: host, PathPrefix: "/backend-api/estuary", Status: httpErr.Status}
+				}
+				if httpErr.Status == http.StatusUnauthorized || (httpErr.Status == http.StatusPaymentRequired && httpErr.Code == "deactivated_workspace") || httpErr.Challenge {
+					return nil, err
+				}
+				return nil, &AttachmentStorageError{Reason: fmt.Sprintf("attachment storage denied the download (HTTP %d)", httpErr.Status), Status: httpErr.Status}
+			}
+			var renewalErr *RenewalError
+			if errors.As(err, &renewalErr) {
+				return nil, err
+			}
+			return nil, &AttachmentStorageError{Reason: "attachment storage download failed"}
+		}
+		data = dl.data
+	case len(host) > len(".oaiusercontent.com") && strings.HasSuffix(host, ".oaiusercontent.com"):
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+		if err != nil {
+			return nil, errors.New("invalid attachment download request")
+		}
+		req.Header.Set("User-Agent", "BeeperDotsBridge/0.1")
+		storage := *c.http
+		storage.Timeout = 0
+		resp, err := storage.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, &AttachmentStorageError{Reason: "attachment storage download failed"}
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
+			return nil, &AttachmentUnavailableError{Reason: "ChatGPT no longer provides this file", Host: host, Status: resp.StatusCode}
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, &AttachmentStorageError{Reason: fmt.Sprintf("attachment storage denied the download (HTTP %d)", resp.StatusCode), Status: resp.StatusCode}
+		}
+		if resp.ContentLength > MaxDownloadSize {
+			return nil, &AttachmentUnavailableError{Reason: errDownloadTooLarge.Error(), Host: host}
+		}
+		data, err = io.ReadAll(io.LimitReader(resp.Body, MaxDownloadSize+1))
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, &AttachmentStorageError{Reason: errDownloadInterrupted.Error()}
+		}
+		if len(data) > MaxDownloadSize {
+			return nil, &AttachmentUnavailableError{Reason: errDownloadTooLarge.Error(), Host: host}
+		}
+	default:
+		return nil, &AttachmentUnavailableError{Reason: "unsupported attachment storage origin", Host: host, PathPrefix: chatgptPathPrefix(u)}
 	}
 	name := strings.Map(func(r rune) rune {
 		if r < 32 || r == 127 || r == '/' || r == '\\' {

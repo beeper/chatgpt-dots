@@ -1088,7 +1088,8 @@ func (c *Client) deliverMedia(ctx context.Context, state *RoomState, m chatgpt.M
 }
 func (c *Client) giveUp(ctx context.Context, m chatgpt.Message, err error) bool {
 	var httpErr *chatgpt.HTTPError
-	if !errors.As(err, &messageError{}) || ctx.Err() != nil || isTransportError(err) || errors.As(err, &httpErr) && !isMessageRejection(httpErr) {
+	var renewalErr *chatgpt.RenewalError
+	if !errors.As(err, &messageError{}) || ctx.Err() != nil || isTransportError(err) || errors.As(err, &renewalErr) || errors.As(err, &httpErr) && (!isMessageRejection(httpErr) || httpErr.Status == http.StatusPaymentRequired && httpErr.Code == "deactivated_workspace") {
 		return false
 	}
 	c.failures[m.ID]++
