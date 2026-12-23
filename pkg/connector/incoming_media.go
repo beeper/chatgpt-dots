@@ -469,6 +469,25 @@ func (c *Client) convertIncomingMessage(ctx context.Context, api *chatgpt.Client
 					return nil, err
 				}
 				if errors.As(err, &unavailable) {
+					logEvt := c.login.Log.Warn()
+					if !resolveReply && (unavailable.Status == http.StatusNotFound || unavailable.Status == http.StatusGone) {
+						logEvt = c.login.Log.Debug()
+					}
+					logEvt = logEvt.
+						Str("message_id", m.ID).
+						Str("file_id", attachment.FileID).
+						Str("reason", unavailable.Reason).
+						Bool("backfill", !resolveReply)
+					if unavailable.Host != "" {
+						logEvt = logEvt.Str("download_host", unavailable.Host)
+					}
+					if unavailable.PathPrefix != "" {
+						logEvt = logEvt.Str("download_path_prefix", unavailable.PathPrefix)
+					}
+					if unavailable.Status != 0 {
+						logEvt = logEvt.Int("status", unavailable.Status)
+					}
+					logEvt.Msg("Bridging ChatGPT attachment as unavailable notice")
 					content = &event.MessageEventContent{MsgType: event.MsgNotice, Body: "[ChatGPT attachment unavailable: " + unavailable.Reason + "]"}
 				} else if !resolveReply {
 					if errors.As(err, &storage) {

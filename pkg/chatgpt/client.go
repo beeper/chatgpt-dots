@@ -364,15 +364,24 @@ func (c *Client) request(ctx context.Context, method, target, token string, body
 	if err != nil {
 		return errors.New("invalid provider request")
 	}
+	rawOut, isRaw := out.(*rawDownload)
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("ChatGPT-Account-Id", c.Identity.Account)
 	req.Header.Set("X-OpenAI-Expected-Account-Id", c.Identity.Account)
-	req.Header.Set("Content-Type", contentType)
+	if !isRaw {
+		req.Header.Set("Content-Type", contentType)
+	}
 	req.Header.Set("User-Agent", "BeeperDotsBridge/0.1")
 	if req.URL.Host == "codex-cloud-backend.chatgpt.com" {
 		req.Header.Set("X-OpenAI-Product-Sku", "unknown")
 	}
-	resp, err := c.http.Do(req)
+	httpClient := c.http
+	if isRaw {
+		copied := *c.http
+		copied.Timeout = 0
+		httpClient = &copied
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -380,6 +389,26 @@ func (c *Client) request(ctx context.Context, method, target, token string, body
 		return fmt.Errorf("%w; delivery may be unknown", ErrTransport)
 	}
 	defer resp.Body.Close()
+	if isRaw {
+		if resp.StatusCode != http.StatusOK {
+			return newHTTPError(resp)
+		}
+		if resp.ContentLength > rawOut.limit {
+			return errDownloadTooLarge
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, rawOut.limit+1))
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return errDownloadInterrupted
+		}
+		if int64(len(data)) > rawOut.limit {
+			return errDownloadTooLarge
+		}
+		rawOut.data = data
+		return nil
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		failure := newHTTPError(resp)
 		failure.PrimaryUnavailable = resp.StatusCode == http.StatusNotFound && req.URL.Path == "/backend-api/tbo/primary" && failure.Detail == "Not Found"
