@@ -364,11 +364,11 @@ func (c *Client) request(ctx context.Context, method, target, token string, body
 	if err != nil {
 		return errors.New("invalid provider request")
 	}
-	rawOut, isRaw := out.(*rawDownload)
+	streamOut, isStream := out.(*openDownload)
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("ChatGPT-Account-Id", c.Identity.Account)
 	req.Header.Set("X-OpenAI-Expected-Account-Id", c.Identity.Account)
-	if !isRaw {
+	if !isStream {
 		req.Header.Set("Content-Type", contentType)
 	}
 	req.Header.Set("User-Agent", "BeeperDotsBridge/0.1")
@@ -376,7 +376,7 @@ func (c *Client) request(ctx context.Context, method, target, token string, body
 		req.Header.Set("X-OpenAI-Product-Sku", "unknown")
 	}
 	httpClient := c.http
-	if isRaw {
+	if isStream {
 		copied := *c.http
 		copied.Timeout = 0
 		httpClient = &copied
@@ -388,25 +388,18 @@ func (c *Client) request(ctx context.Context, method, target, token string, body
 		}
 		return fmt.Errorf("%w; delivery may be unknown", ErrTransport)
 	}
-	defer resp.Body.Close()
-	if isRaw {
+	closeBody := true
+	defer func() {
+		if closeBody {
+			_ = resp.Body.Close()
+		}
+	}()
+	if isStream {
 		if resp.StatusCode != http.StatusOK {
 			return newHTTPError(resp)
 		}
-		if resp.ContentLength > rawOut.limit {
-			return errDownloadTooLarge
-		}
-		data, err := io.ReadAll(io.LimitReader(resp.Body, rawOut.limit+1))
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return errDownloadInterrupted
-		}
-		if int64(len(data)) > rawOut.limit {
-			return errDownloadTooLarge
-		}
-		rawOut.data = data
+		closeBody = false
+		streamOut.resp = resp
 		return nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
