@@ -13,7 +13,7 @@ protocol can interrupt the connection.
 - Text messages, including incoming Markdown formatting.
 - Quoted replies and native reply threads in both directions.
 - Emoji reactions in both directions, with one reaction per person per message.
-- Images, files and videos in both directions, with a bridge-local 20 MiB limit.
+- Images, files and videos in both directions (20 MiB outgoing limit; incoming files stream up to the homeserver media upload limit).
 - Task cards whose titles and status update in place.
 - Confirmation cards, single-choice requests and Dot option pickers as polls, with accept, decline and status commands as a fallback for confirmations.
 - Incoming typing indicators.

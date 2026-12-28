@@ -53,8 +53,9 @@ either participant's messages. Retry reservations include the reply target, and
 an uncertain reply is reconciled through the native reply history before another
 send is attempted. Targets must belong to the same bridged account and room.
 
-Text is rendered as safe Matrix HTML. Media uses native room uploads and Matrix
-media transfer, with a 20 MiB bridge limit. Task attachments become cards whose
+Text is rendered as safe Matrix HTML. Outgoing media uses native room uploads
+with a 20 MiB bridge limit; incoming media streams into Matrix up to the
+homeserver's media upload limit. Task attachments become cards whose
 title and status update in place, not Matrix threads. Cards refresh every few
 seconds while changing and back off while unchanged. After a successful refresh
 confirms a task has been finished for an hour, its card leaves frequent polling.

@@ -1,13 +1,18 @@
 package connector
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"mime"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
+	"io"
 	"net/http"
 	"net/url"
 	"path"
@@ -21,6 +26,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 )
 
 type incomingAttachment struct {
@@ -454,12 +460,11 @@ func (c *Client) convertIncomingMessage(ctx context.Context, api *chatgpt.Client
 			}
 			exhausted := false
 			if media == nil {
-				mediaKey := m.ID + "\x00" + attachment.FileID
-				if !resolveReply && c.backfillMediaExhausted(state.Profile.Room, mediaKey) {
+				if !resolveReply && c.backfillMediaExhausted(state.Profile.Room, m.ID+"\x00"+attachment.FileID) {
 					content = &event.MessageEventContent{MsgType: event.MsgNotice, Body: "[ChatGPT attachment unavailable: ChatGPT attachment download is not ready]"}
 					exhausted = true
 				} else {
-					content, err = incomingFile(ctx, api, state, portal, intent, attachment.FileID)
+					content, err = c.incomingFile(ctx, api, state, portal, intent, attachment.FileID)
 				}
 			}
 			if err != nil {
@@ -486,6 +491,12 @@ func (c *Client) convertIncomingMessage(ctx context.Context, api *chatgpt.Client
 					}
 					if unavailable.Status != 0 {
 						logEvt = logEvt.Int("status", unavailable.Status)
+					}
+					if unavailable.Size > 0 {
+						logEvt = logEvt.Int64("size", unavailable.Size)
+					}
+					if unavailable.Limit > 0 {
+						logEvt = logEvt.Int64("limit", unavailable.Limit)
 					}
 					logEvt.Msg("Bridging ChatGPT attachment as unavailable notice")
 					content = &event.MessageEventContent{MsgType: event.MsgNotice, Body: "[ChatGPT attachment unavailable: " + unavailable.Reason + "]"}
@@ -535,28 +546,144 @@ func (c *Client) convertIncomingMessage(ctx context.Context, api *chatgpt.Client
 	return result, nil
 }
 
-func incomingFile(ctx context.Context, api *chatgpt.Client, state *RoomState, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, fileID string) (*event.MessageEventContent, error) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
+const (
+	incomingFileTimeout = 5 * time.Minute
+	mimeSniffBytes      = 4096
+)
+
+func (c *Client) incomingFile(ctx context.Context, api *chatgpt.Client, state *RoomState, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, fileID string) (*event.MessageEventContent, error) {
 	if fileID == "" {
 		return nil, &chatgpt.AttachmentUnavailableError{Reason: "missing file identity"}
 	}
-	file, err := api.DownloadAttachment(ctx, state.Profile.Room, fileID)
+	dlCtx, cancel := context.WithTimeout(ctx, incomingFileTimeout)
+	defer cancel()
+	maxSize := c.connector.maxDownloadSize()
+	stream, err := api.OpenAttachment(dlCtx, state.Profile.Room, fileID, maxSize)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if dlCtx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
+			if c.login != nil {
+				c.login.Log.Warn().Err(err).Str("file_id", fileID).Msg("ChatGPT attachment download timed out")
+			}
+			return nil, &chatgpt.AttachmentStorageError{Reason: "attachment download timed out", Err: err}
+		}
 		return nil, err
 	}
-	if file == nil || len(file.Data) > chatgpt.MaxDownloadSize {
-		return nil, errors.New("ChatGPT attachment violates the download contract; checkpoint retained")
-	}
-	name := path.Base(strings.ReplaceAll(file.Name, "\\", "/"))
+	defer stream.Close()
+	name := path.Base(strings.ReplaceAll(stream.Name, "\\", "/"))
 	if name == "" || name == "." || name == "/" {
 		name = "attachment"
 	}
-	mimeType, _, err := mime.ParseMediaType(file.MIME)
-	if err != nil || mimeType == "" {
-		mimeType = "application/octet-stream"
+	headBuf := make([]byte, mimeSniffBytes)
+	headLen, headErr := io.ReadFull(stream, headBuf)
+	head := headBuf[:headLen]
+	shortRead := headErr == io.EOF || headErr == io.ErrUnexpectedEOF
+	if headErr != nil && !shortRead {
+		return nil, c.classifyDownloadReadError(ctx, dlCtx, fileID, stream.Host, headErr)
 	}
-	content := &event.MessageEventContent{MsgType: event.MsgFile, Body: name, FileName: name, Info: &event.FileInfo{MimeType: mimeType, Size: len(file.Data), Width: max(0, file.Width), Height: max(0, file.Height)}}
+	mimeType := chatgpt.DetectAttachmentMIME(stream.MIME, name, head)
+	var mxcURL id.ContentURIString
+	var encFile *event.EncryptedFileInfo
+	var written int64
+	var width, height int
+	if shortRead {
+		written = int64(len(head))
+		if strings.HasPrefix(mimeType, "image/") {
+			if cfg, _, decErr := image.DecodeConfig(bytes.NewReader(head)); decErr == nil && cfg.Width > 0 && cfg.Height > 0 {
+				width, height = cfg.Width, cfg.Height
+			}
+		}
+		mxcURL, encFile, err = intent.UploadMedia(dlCtx, portal.MXID, head, name, mimeType)
+	} else {
+		uploadSize := stream.ContentLength
+		if uploadSize < 0 {
+			uploadSize = 0
+		}
+		mxcURL, encFile, err = intent.UploadMediaStream(dlCtx, portal.MXID, uploadSize, false, func(writer io.Writer) (*bridgev2.FileStreamResult, error) {
+			if _, writeErr := writer.Write(head); writeErr != nil {
+				return nil, writeErr
+			}
+			copied, copyErr := io.Copy(writer, stream)
+			written = int64(len(head)) + copied
+			if copyErr != nil {
+				var unavailable *chatgpt.AttachmentUnavailableError
+				var storage *chatgpt.AttachmentStorageError
+				if errors.As(copyErr, &unavailable) || errors.As(copyErr, &storage) {
+					return nil, c.classifyDownloadReadError(ctx, dlCtx, fileID, stream.Host, copyErr)
+				}
+				return nil, copyErr
+			}
+			if strings.HasPrefix(mimeType, "image/") {
+				var imgReader io.Reader
+				if b, ok := writer.(*bytes.Buffer); ok {
+					imgReader = bytes.NewReader(b.Bytes())
+				} else if rs, ok := writer.(io.ReadSeeker); ok {
+					if _, seekErr := rs.Seek(0, io.SeekStart); seekErr == nil {
+						imgReader = rs
+					}
+				}
+				if imgReader != nil {
+					if cfg, _, decErr := image.DecodeConfig(imgReader); decErr == nil && cfg.Width > 0 && cfg.Height > 0 {
+						width, height = cfg.Width, cfg.Height
+					}
+				}
+			}
+			return &bridgev2.FileStreamResult{FileName: name, MimeType: mimeType}, nil
+		})
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		var unavailable *chatgpt.AttachmentUnavailableError
+		var storage *chatgpt.AttachmentStorageError
+		var httpErr mautrix.HTTPError
+		if errors.As(err, &unavailable) {
+			return nil, unavailable
+		} else if errors.As(err, &storage) {
+			return nil, storage
+		} else if errors.Is(err, bridgev2.ErrMediaTooLarge) || errors.Is(err, mautrix.MTooLarge) || (errors.As(err, &httpErr) && httpErr.IsStatus(http.StatusRequestEntityTooLarge)) {
+			size := stream.ContentLength
+			if size <= 0 {
+				size = written
+			}
+			return nil, &chatgpt.AttachmentUnavailableError{
+				Reason:     "file exceeds the Matrix media limit",
+				Host:       stream.Host,
+				PathPrefix: stream.PathPrefix,
+				Size:       size,
+				Limit:      c.connector.maxDownloadSize(),
+			}
+		} else if dlCtx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
+			if c.login != nil {
+				c.login.Log.Warn().Err(err).Str("file_id", fileID).Msg("Matrix attachment upload timed out")
+			}
+			return nil, &chatgpt.AttachmentStorageError{Reason: "Matrix attachment upload timed out", Err: err}
+		} else {
+			status := 0
+			if errors.As(err, &httpErr) {
+				if httpErr.Response != nil {
+					status = httpErr.Response.StatusCode
+				} else if httpErr.RespError != nil {
+					status = httpErr.RespError.StatusCode
+				}
+			}
+			if c.login != nil {
+				c.login.Log.Warn().Err(err).Str("file_id", fileID).Int("status", status).Msg("Matrix attachment upload failed")
+			}
+			return nil, &chatgpt.AttachmentStorageError{Status: status, Reason: "Matrix attachment upload failed", Err: err}
+		}
+	}
+	content := &event.MessageEventContent{
+		MsgType:  event.MsgFile,
+		Body:     name,
+		FileName: name,
+		URL:      mxcURL,
+		File:     encFile,
+		Info:     &event.FileInfo{MimeType: mimeType, Size: int(written), Width: max(0, width), Height: max(0, height)},
+	}
 	if strings.HasPrefix(mimeType, "image/") {
 		content.MsgType = event.MsgImage
 	} else if strings.HasPrefix(mimeType, "video/") {
@@ -564,25 +691,35 @@ func incomingFile(ctx context.Context, api *chatgpt.Client, state *RoomState, po
 	} else if strings.HasPrefix(mimeType, "audio/") {
 		content.MsgType = event.MsgAudio
 	}
-	content.URL, content.File, err = intent.UploadMedia(ctx, portal.MXID, file.Data, name, mimeType)
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	var httpErr mautrix.HTTPError
-	if errors.Is(err, bridgev2.ErrMediaTooLarge) || errors.Is(err, mautrix.MTooLarge) || (errors.As(err, &httpErr) && httpErr.IsStatus(http.StatusRequestEntityTooLarge)) {
-		return nil, &chatgpt.AttachmentUnavailableError{Reason: "file exceeds the Matrix media limit"}
-	} else if err != nil {
-		status := 0
-		if errors.As(err, &httpErr) {
-			if httpErr.Response != nil {
-				status = httpErr.Response.StatusCode
-			} else if httpErr.RespError != nil {
-				status = httpErr.RespError.StatusCode
-			}
-		}
-		return nil, &chatgpt.AttachmentStorageError{Status: status, Reason: "Matrix attachment upload failed"}
-	}
 	return content, nil
+}
+
+func (c *Client) classifyDownloadReadError(ctx, dlCtx context.Context, fileID, host string, err error) error {
+	var unavailable *chatgpt.AttachmentUnavailableError
+	if errors.As(err, &unavailable) {
+		return unavailable
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	cause := err
+	var storage *chatgpt.AttachmentStorageError
+	if errors.As(err, &storage) && storage.Err != nil {
+		cause = storage.Err
+	}
+	if dlCtx.Err() != nil && errors.Is(cause, context.DeadlineExceeded) {
+		if c.login != nil {
+			c.login.Log.Warn().Err(cause).Str("file_id", fileID).Str("download_host", host).Msg("ChatGPT attachment download timed out")
+		}
+		return &chatgpt.AttachmentStorageError{Reason: "attachment download timed out", Err: cause}
+	}
+	if c.login != nil {
+		c.login.Log.Warn().Err(cause).Str("file_id", fileID).Str("download_host", host).Msg("ChatGPT attachment download interrupted")
+	}
+	if storage != nil {
+		return storage
+	}
+	return &chatgpt.AttachmentStorageError{Reason: "attachment download interrupted", Err: err}
 }
 
 type mediaRetryError struct{ error }

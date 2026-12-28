@@ -17,16 +17,8 @@ import (
 	"github.com/gabriel-vasile/mimetype"
 )
 
-const MaxDownloadSize = 20 << 20
-
-var (
-	errDownloadTooLarge    = errors.New("file exceeds the bridge-local 20 MiB limit")
-	errDownloadInterrupted = errors.New("attachment download interrupted")
-)
-
-type rawDownload struct {
-	limit int64
-	data  []byte
+type openDownload struct {
+	resp *http.Response
 }
 
 type AttachmentUnavailableError struct {
@@ -34,6 +26,8 @@ type AttachmentUnavailableError struct {
 	Host       string
 	PathPrefix string
 	Status     int
+	Size       int64
+	Limit      int64
 }
 
 func (e *AttachmentUnavailableError) Error() string { return e.Reason }
@@ -42,16 +36,63 @@ type AttachmentStorageError struct {
 	Reason   string
 	Status   int
 	NotReady bool
+	Err      error
 }
 
 func (e *AttachmentStorageError) Error() string { return e.Reason }
+func (e *AttachmentStorageError) Unwrap() error { return e.Err }
 
 type FileData struct {
-	Name   string
 	MIME   string
 	Data   []byte
 	Width  int
 	Height int
+}
+
+type AttachmentStream struct {
+	Name          string
+	MIME          string
+	ContentLength int64
+	Host          string
+	PathPrefix    string
+	maxSize       int64
+	read          int64
+	body          io.ReadCloser
+}
+
+func tooLargeAttachmentError(host, pathPrefix string, size, limit int64) *AttachmentUnavailableError {
+	return &AttachmentUnavailableError{
+		Reason:     "file exceeds the Matrix media limit",
+		Host:       host,
+		PathPrefix: pathPrefix,
+		Size:       max(0, size),
+		Limit:      limit,
+	}
+}
+
+func (s *AttachmentStream) Read(p []byte) (int, error) {
+	if s.read > s.maxSize {
+		return 0, tooLargeAttachmentError(s.Host, s.PathPrefix, s.ContentLength, s.maxSize)
+	}
+	remaining := s.maxSize - s.read
+	if int64(len(p))-1 > remaining {
+		p = p[:remaining+1]
+	}
+	n, err := s.body.Read(p)
+	if n > 0 {
+		s.read += int64(n)
+		if s.read > s.maxSize {
+			return 0, tooLargeAttachmentError(s.Host, s.PathPrefix, s.ContentLength, s.maxSize)
+		}
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return n, &AttachmentStorageError{Reason: "attachment download interrupted", Err: err}
+	}
+	return n, err
+}
+
+func (s *AttachmentStream) Close() error {
+	return s.body.Close()
 }
 
 func chatgptPathPrefix(u *url.URL) string {
@@ -83,7 +124,26 @@ func isEstuaryContentURL(u *url.URL) bool {
 		(u.Path == "/backend-api/estuary/content" || u.Path == "/backend-api/estuary/content/")
 }
 
-func (c *Client) DownloadAttachment(ctx context.Context, room, fileID string) (*FileData, error) {
+func DetectAttachmentMIME(declaredMIME, name string, head []byte) string {
+	mimeType, _, err := mime.ParseMediaType(declaredMIME)
+	if err != nil || mimeType == "" || mimeType == "application/octet-stream" || mimeType == "application/zip" {
+		mimeType, _, _ = mime.ParseMediaType(mimetype.Detect(head).String())
+		if mimeType == "application/octet-stream" {
+			if extensionType := mime.TypeByExtension(strings.ToLower(path.Ext(name))); extensionType != "" {
+				mimeType, _, _ = mime.ParseMediaType(extensionType)
+			}
+		}
+	}
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	return mimeType
+}
+
+func (c *Client) OpenAttachment(ctx context.Context, room, fileID string, maxSize int64) (*AttachmentStream, error) {
+	if maxSize <= 0 {
+		return nil, errors.New("invalid attachment size limit")
+	}
 	c.mu.RLock()
 	verified := c.rooms[room]
 	c.mu.RUnlock()
@@ -122,23 +182,19 @@ func (c *Client) DownloadAttachment(ctx context.Context, room, fileID string) (*
 		return nil, &AttachmentUnavailableError{Reason: "unsupported attachment storage origin", Host: host, PathPrefix: prefix}
 	}
 	host := strings.ToLower(u.Hostname())
-	var data []byte
+	var resp *http.Response
+	var pathPrefix string
 	switch {
 	case isEstuaryContentURL(u):
+		pathPrefix = "/backend-api/estuary"
 		apiPath := strings.TrimPrefix(u.Path, "/backend-api")
 		if u.RawQuery != "" {
 			apiPath += "?" + u.RawQuery
 		}
-		dl := rawDownload{limit: MaxDownloadSize}
+		var dl openDownload
 		if err = c.do(ctx, http.MethodGet, apiPath, nil, &dl); err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 				return nil, ctx.Err()
-			}
-			if errors.Is(err, errDownloadTooLarge) {
-				return nil, &AttachmentUnavailableError{Reason: errDownloadTooLarge.Error(), Host: host, PathPrefix: "/backend-api/estuary"}
-			}
-			if errors.Is(err, errDownloadInterrupted) {
-				return nil, &AttachmentStorageError{Reason: errDownloadInterrupted.Error()}
 			}
 			var httpErr *HTTPError
 			if errors.As(err, &httpErr) {
@@ -146,7 +202,7 @@ func (c *Client) DownloadAttachment(ctx context.Context, room, fileID string) (*
 					return nil, err
 				}
 				if httpErr.Status == http.StatusNotFound || httpErr.Status == http.StatusGone {
-					return nil, &AttachmentUnavailableError{Reason: "ChatGPT no longer provides this file", Host: host, PathPrefix: "/backend-api/estuary", Status: httpErr.Status}
+					return nil, &AttachmentUnavailableError{Reason: "ChatGPT no longer provides this file", Host: host, PathPrefix: pathPrefix, Status: httpErr.Status}
 				}
 				if httpErr.Status == http.StatusUnauthorized || (httpErr.Status == http.StatusPaymentRequired && httpErr.Code == "deactivated_workspace") || httpErr.Challenge {
 					return nil, err
@@ -159,7 +215,7 @@ func (c *Client) DownloadAttachment(ctx context.Context, room, fileID string) (*
 			}
 			return nil, &AttachmentStorageError{Reason: "attachment storage download failed"}
 		}
-		data = dl.data
+		resp = dl.resp
 	case len(host) > len(".oaiusercontent.com") && strings.HasSuffix(host, ".oaiusercontent.com"):
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
@@ -168,35 +224,27 @@ func (c *Client) DownloadAttachment(ctx context.Context, room, fileID string) (*
 		req.Header.Set("User-Agent", "BeeperDotsBridge/0.1")
 		storage := *c.http
 		storage.Timeout = 0
-		resp, err := storage.Do(req)
+		resp, err = storage.Do(req)
 		if err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 				return nil, ctx.Err()
 			}
 			return nil, &AttachmentStorageError{Reason: "attachment storage download failed"}
 		}
-		defer resp.Body.Close()
 		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
+			_ = resp.Body.Close()
 			return nil, &AttachmentUnavailableError{Reason: "ChatGPT no longer provides this file", Host: host, Status: resp.StatusCode}
 		}
 		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
 			return nil, &AttachmentStorageError{Reason: fmt.Sprintf("attachment storage denied the download (HTTP %d)", resp.StatusCode), Status: resp.StatusCode}
-		}
-		if resp.ContentLength > MaxDownloadSize {
-			return nil, &AttachmentUnavailableError{Reason: errDownloadTooLarge.Error(), Host: host}
-		}
-		data, err = io.ReadAll(io.LimitReader(resp.Body, MaxDownloadSize+1))
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, &AttachmentStorageError{Reason: errDownloadInterrupted.Error()}
-		}
-		if len(data) > MaxDownloadSize {
-			return nil, &AttachmentUnavailableError{Reason: errDownloadTooLarge.Error(), Host: host}
 		}
 	default:
 		return nil, &AttachmentUnavailableError{Reason: "unsupported attachment storage origin", Host: host, PathPrefix: chatgptPathPrefix(u)}
+	}
+	if resp.ContentLength > maxSize {
+		_ = resp.Body.Close()
+		return nil, tooLargeAttachmentError(host, pathPrefix, resp.ContentLength, maxSize)
 	}
 	name := strings.Map(func(r rune) rune {
 		if r < 32 || r == 127 || r == '/' || r == '\\' {
@@ -213,23 +261,15 @@ func (c *Client) DownloadAttachment(ctx context.Context, room, fileID string) (*
 			name = name[:len(name)-1]
 		}
 	}
-	mimeType, _, err := mime.ParseMediaType(metadata.MIME)
-	if err != nil || mimeType == "" || mimeType == "application/octet-stream" || mimeType == "application/zip" {
-		mimeType, _, _ = mime.ParseMediaType(mimetype.Detect(data).String())
-		if mimeType == "application/octet-stream" {
-			if extensionType := mime.TypeByExtension(strings.ToLower(path.Ext(name))); extensionType != "" {
-				mimeType, _, _ = mime.ParseMediaType(extensionType)
-			}
-		}
-	}
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
-	}
-	file := &FileData{Name: name, MIME: mimeType, Data: data}
-	if config, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil && config.Width > 0 && config.Height > 0 {
-		file.Width, file.Height = config.Width, config.Height
-	}
-	return file, nil
+	return &AttachmentStream{
+		Name:          name,
+		MIME:          metadata.MIME,
+		ContentLength: resp.ContentLength,
+		Host:          host,
+		PathPrefix:    pathPrefix,
+		maxSize:       maxSize,
+		body:          resp.Body,
+	}, nil
 }
 
 func (c *Client) LinkThumbnail(ctx context.Context, thumbnailURL string) (*FileData, error) {
