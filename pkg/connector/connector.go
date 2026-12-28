@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.mau.fi/util/configupgrade"
@@ -13,11 +14,14 @@ import (
 	"maunium.net/go/mautrix/bridgev2/networkid"
 )
 
+const defaultMaxDownloadSize = 50 << 20
+
 type Connector struct {
-	bridge     *bridgev2.Bridge
-	startedAt  time.Time
-	loginMu    sync.Mutex
-	loggingOut map[networkid.UserLoginID]bool
+	bridge      *bridgev2.Bridge
+	startedAt   time.Time
+	loginMu     sync.Mutex
+	loggingOut  map[networkid.UserLoginID]bool
+	maxFileSize atomic.Int64
 }
 
 func (c *Connector) Init(b *bridgev2.Bridge) {
@@ -59,12 +63,26 @@ func (c *Connector) GetBridgeInfoVersion() (int, int) { return 2, 10 }
 func (c *Connector) GetConfig() (string, any, configupgrade.Upgrader) {
 	return "", nil, nil
 }
+func (c *Connector) SetMaxFileSize(maxSize int64) {
+	c.maxFileSize.Store(maxSize)
+}
+
+func (c *Connector) maxDownloadSize() int64 {
+	if c != nil {
+		if limit := c.maxFileSize.Load(); limit > 0 {
+			return limit
+		}
+	}
+	return defaultMaxDownloadSize
+}
+
 func (c *Connector) LoadUserLogin(_ context.Context, l *bridgev2.UserLogin) error {
 	l.Client = &Client{connector: c, login: l, meta: l.Metadata.(*LoginMetadata)}
 	return nil
 }
 
 var (
-	_ bridgev2.NetworkConnector = (*Connector)(nil)
-	_ bridgev2.ProxyingNetwork  = (*Connector)(nil)
+	_ bridgev2.NetworkConnector      = (*Connector)(nil)
+	_ bridgev2.MaxFileSizeingNetwork = (*Connector)(nil)
+	_ bridgev2.ProxyingNetwork       = (*Connector)(nil)
 )
