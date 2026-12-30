@@ -1198,7 +1198,7 @@ func (c *Client) deliver(ctx context.Context, state *RoomState, m chatgpt.Messag
 		}
 		addedParts := *converted
 		addedParts.Parts = nil
-		result := &bridgev2.ConvertedEdit{AddedParts: &addedParts}
+		result := &bridgev2.ConvertedEdit{}
 		byID := make(map[networkid.PartID]*database.Message, len(existing))
 		for _, part := range existing {
 			byID[part.PartID] = part
@@ -1211,8 +1211,11 @@ func (c *Client) deliver(ctx context.Context, state *RoomState, m chatgpt.Messag
 				}
 				result.ModifiedParts = append(result.ModifiedParts, edit)
 			} else {
-				result.AddedParts.Parts = append(result.AddedParts.Parts, part)
+				addedParts.Parts = append(addedParts.Parts, part)
 			}
+		}
+		if len(addedParts.Parts) > 0 {
+			result.AddedParts = &addedParts
 		}
 		return result, nil
 	}
