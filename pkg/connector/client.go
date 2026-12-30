@@ -876,70 +876,11 @@ func (c *Client) poll(ctx context.Context, api *chatgpt.Client) (err error) {
 				return err
 			}
 		}
-		seen := map[string]bool{}
-		for {
-			if seen[after] {
-				return errors.New("provider pagination repeated; checkpoint retained")
-			}
-			seen[after] = true
-			page, err := api.Messages(ctx, state.Profile.Room, after)
-			if err != nil {
+		if err := c.pollMessages(ctx, api, state, after, full); err != nil {
+			if !onlyMediaRetries(err) {
 				return err
 			}
-			sort.SliceStable(page.Items, func(i, j int) bool { return page.Items[i].Created.Before(page.Items[j].Created) })
-			for _, m := range page.Items {
-				if m.ID == "" || m.Created.IsZero() {
-					c.login.Log.Error().Str("message_id", m.ID).Msg("Skipping ChatGPT message without a stable identity or timestamp")
-					continue
-				}
-				if m.ID == state.Baseline || m.Created.Before(state.Linked) {
-					continue
-				}
-				fingerprint, ok := messageFingerprint(m)
-				if full || !ok || c.delivered[m.ID] != fingerprint {
-					if err = c.deliverMedia(ctx, state, m, after); err != nil {
-						if !onlyMediaRetries(err) {
-							return err
-						}
-						pending = errors.Join(pending, err)
-						if !full {
-							if err = c.advanceCursor(ctx, state, m.ID); err != nil {
-								return err
-							}
-						}
-						continue
-					}
-					if ok {
-						if _, exists := c.delivered[m.ID]; !exists {
-							if len(c.deliveredOrder) == 33 {
-								delete(c.delivered, c.deliveredOrder[0])
-								c.deliveredOrder = c.deliveredOrder[1:]
-							}
-							c.deliveredOrder = append(c.deliveredOrder, m.ID)
-						}
-						c.delivered[m.ID] = fingerprint
-					}
-				}
-				if !full {
-					if err = c.advanceCursor(ctx, state, m.ID); err != nil {
-						return err
-					}
-				}
-			}
-			if len(page.Items) == 0 || (len(page.Items) < 32 && page.Next == "") {
-				break
-			}
-			next := page.Items[len(page.Items)-1].ID
-			if page.Next != "" {
-				next = page.Next
-			}
-			if next == after {
-				return errors.New("provider pagination did not advance")
-			}
-			if full {
-				c.rescanAfter[state.Profile.Room] = next
-			}
-			after = next
+			pending = errors.Join(pending, err)
 		}
 		if recheck {
 			if err := c.refreshOpenPolls(ctx, api, state); err != nil {
@@ -978,53 +919,187 @@ func (c *Client) poll(ctx context.Context, api *chatgpt.Client) (err error) {
 	}
 	return pending
 }
+
+type refreshedMessage struct {
+	message  chatgpt.Message
+	previous string
+}
+
+func (c *Client) pollMessages(ctx context.Context, api *chatgpt.Client, state *RoomState, after string, full bool) error {
+	var pending error
+	seen := map[string]bool{}
+	for {
+		if seen[after] {
+			return errors.New("provider pagination repeated; checkpoint retained")
+		}
+		seen[after] = true
+		page, err := api.Messages(ctx, state.Profile.Room, after)
+		if err != nil {
+			return err
+		}
+		sort.SliceStable(page.Items, func(i, j int) bool { return page.Items[i].Created.Before(page.Items[j].Created) })
+		for _, m := range page.Items {
+			if m.ID == "" || m.Created.IsZero() {
+				c.login.Log.Error().Str("message_id", m.ID).Msg("Skipping ChatGPT message without a stable identity or timestamp")
+				continue
+			}
+			if m.ID == state.Baseline || m.Created.Before(state.Linked) {
+				continue
+			}
+			fingerprint, ok := messageFingerprint(m)
+			if full || !ok || c.delivered[m.ID] != fingerprint {
+				if err = c.deliverMedia(ctx, state, m, after); err != nil {
+					if !onlyMediaRetries(err) {
+						return err
+					}
+					pending = errors.Join(pending, err)
+					if !full {
+						if err = c.advanceCursor(ctx, state, m.ID); err != nil {
+							return err
+						}
+					}
+					continue
+				}
+				if ok {
+					if _, exists := c.delivered[m.ID]; !exists {
+						if len(c.deliveredOrder) == 33 {
+							delete(c.delivered, c.deliveredOrder[0])
+							c.deliveredOrder = c.deliveredOrder[1:]
+						}
+						c.deliveredOrder = append(c.deliveredOrder, m.ID)
+					}
+					c.delivered[m.ID] = fingerprint
+				}
+			}
+			if !full {
+				if err = c.advanceCursor(ctx, state, m.ID); err != nil {
+					return err
+				}
+			}
+		}
+		if len(page.Items) == 0 || (len(page.Items) < 32 && page.Next == "") {
+			break
+		}
+		next := page.Items[len(page.Items)-1].ID
+		if page.Next != "" {
+			next = page.Next
+		}
+		if next == after {
+			return errors.New("provider pagination did not advance")
+		}
+		if full {
+			c.rescanAfter[state.Profile.Room] = next
+		}
+		after = next
+	}
+	return pending
+}
+func (c *Client) requeueRefreshes(room string, queued map[string]bool) {
+	if len(queued) == 0 {
+		return
+	}
+	c.refreshMu.Lock()
+	if c.refresh == nil {
+		c.refresh = make(map[string]map[string]bool)
+	}
+	if c.refresh[room] == nil {
+		c.refresh[room] = make(map[string]bool)
+	}
+	for id, changed := range queued {
+		c.refresh[room][id] = c.refresh[room][id] || changed
+	}
+	c.refreshMu.Unlock()
+}
+func (c *Client) messageSeen(ctx context.Context, state *RoomState, id string) (bool, error) {
+	if _, delivered := c.delivered[id]; delivered {
+		return true, nil
+	}
+	if _, retrying := state.Media[id]; retrying {
+		return true, nil
+	}
+	existing, err := c.connector.bridge.DB.Message.GetFirstPartByID(ctx, c.login.ID, networkid.MessageID(id))
+	return existing != nil, err
+}
 func (c *Client) refreshMessages(ctx context.Context, api *chatgpt.Client, state *RoomState) error {
 	c.refreshMu.Lock()
 	queued := c.refresh[state.Profile.Room]
 	delete(c.refresh, state.Profile.Room)
 	c.refreshMu.Unlock()
+	if len(queued) == 0 {
+		return nil
+	}
 	var pending error
+	needCatchUp := false
 	for id, changed := range queued {
-		err := c.refreshMessage(ctx, api, state, id, changed)
-		if err != nil && !onlyMediaRetries(err) {
-			c.refreshMu.Lock()
-			for id, changed := range queued {
-				if c.refresh == nil {
-					c.refresh = make(map[string]map[string]bool)
-				}
-				if c.refresh[state.Profile.Room] == nil {
-					c.refresh[state.Profile.Room] = make(map[string]bool)
-				}
-				c.refresh[state.Profile.Room][id] = c.refresh[state.Profile.Room][id] || changed
-			}
-			c.refreshMu.Unlock()
+		seen, err := c.messageSeen(ctx, state, id)
+		if err != nil {
+			c.requeueRefreshes(state.Profile.Room, queued)
 			return err
 		}
-		pending = errors.Join(pending, err)
-		delete(queued, id)
+		if seen {
+			if !changed {
+				delete(queued, id)
+			}
+			continue
+		}
+		needCatchUp = true
+	}
+	if needCatchUp {
+		if err := c.pollMessages(ctx, api, state, state.Cursor, false); err != nil {
+			if !onlyMediaRetries(err) {
+				c.requeueRefreshes(state.Profile.Room, queued)
+				return err
+			}
+			pending = errors.Join(pending, err)
+		}
+	}
+	toFetch := make([]string, 0, len(queued))
+	for id, changed := range queued {
+		if !changed {
+			seen, err := c.messageSeen(ctx, state, id)
+			if err != nil {
+				c.requeueRefreshes(state.Profile.Room, queued)
+				return err
+			}
+			if seen {
+				delete(queued, id)
+				continue
+			}
+		}
+		toFetch = append(toFetch, id)
+	}
+	sort.Strings(toFetch)
+	fetched := make([]refreshedMessage, 0, len(toFetch))
+	for _, id := range toFetch {
+		m, previous, err := api.MessageAndPrevious(ctx, state.Profile.Room, id)
+		var httpErr *chatgpt.HTTPError
+		if errors.Is(err, chatgpt.ErrMessageNotFound) || errors.As(err, &httpErr) && httpErr.Status == http.StatusNotFound {
+			c.login.Log.Debug().Err(err).Str("message_id", id).Msg("ChatGPT no longer returns a message it reported as changed")
+			delete(queued, id)
+			continue
+		} else if err != nil {
+			c.requeueRefreshes(state.Profile.Room, queued)
+			return err
+		}
+		if previous == "" {
+			previous = state.Baseline
+		}
+		fetched = append(fetched, refreshedMessage{message: *m, previous: previous})
+	}
+	sort.SliceStable(fetched, func(i, j int) bool {
+		return fetched[i].message.Created.Before(fetched[j].message.Created)
+	})
+	for _, item := range fetched {
+		if err := c.deliverMedia(ctx, state, item.message, item.previous); err != nil {
+			if !onlyMediaRetries(err) {
+				c.requeueRefreshes(state.Profile.Room, queued)
+				return err
+			}
+			pending = errors.Join(pending, err)
+		}
+		delete(queued, item.message.ID)
 	}
 	return pending
-}
-func (c *Client) refreshMessage(ctx context.Context, api *chatgpt.Client, state *RoomState, id string, changed bool) error {
-	existing, err := c.connector.bridge.DB.Message.GetFirstPartByID(ctx, c.login.ID, networkid.MessageID(id))
-	if err != nil {
-		return err
-	}
-	if existing != nil && !changed {
-		return nil
-	}
-	m, previous, err := api.MessageAndPrevious(ctx, state.Profile.Room, id)
-	var httpErr *chatgpt.HTTPError
-	if errors.Is(err, chatgpt.ErrMessageNotFound) || errors.As(err, &httpErr) && httpErr.Status == http.StatusNotFound {
-		c.login.Log.Debug().Err(err).Str("message_id", id).Msg("ChatGPT no longer returns a message it reported as changed")
-		return nil
-	} else if err != nil {
-		return err
-	}
-	if previous == "" {
-		previous = state.Baseline
-	}
-	return c.deliverMedia(ctx, state, *m, previous)
 }
 func (c *Client) saveMediaRetry(ctx context.Context, state *RoomState, id, after, revision string, failed bool) error {
 	c.mu.Lock()
@@ -1198,7 +1273,7 @@ func (c *Client) deliver(ctx context.Context, state *RoomState, m chatgpt.Messag
 		}
 		addedParts := *converted
 		addedParts.Parts = nil
-		result := &bridgev2.ConvertedEdit{AddedParts: &addedParts}
+		result := &bridgev2.ConvertedEdit{}
 		byID := make(map[networkid.PartID]*database.Message, len(existing))
 		for _, part := range existing {
 			byID[part.PartID] = part
@@ -1211,8 +1286,14 @@ func (c *Client) deliver(ctx context.Context, state *RoomState, m chatgpt.Messag
 				}
 				result.ModifiedParts = append(result.ModifiedParts, edit)
 			} else {
-				result.AddedParts.Parts = append(result.AddedParts.Parts, part)
+				addedParts.Parts = append(addedParts.Parts, part)
 			}
+		}
+		if len(addedParts.Parts) > 0 {
+			if m.Sender == state.DotMember && addedParts.ReplyTo != nil {
+				addedParts.ReplyTo.MessageID = c.answeredPickerReplyTarget(ctx, state, addedParts.ReplyTo.MessageID)
+			}
+			result.AddedParts = &addedParts
 		}
 		return result, nil
 	}

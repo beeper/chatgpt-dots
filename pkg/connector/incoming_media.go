@@ -356,14 +356,14 @@ func (c *Client) convertIncomingMessage(ctx context.Context, api *chatgpt.Client
 	}
 	result := &bridgev2.ConvertedMessage{}
 	nativeReply(m, result, existing)
+	if resolveReply && existing == nil && m.Sender == state.DotMember && result.ReplyTo != nil {
+		result.ReplyTo.MessageID = c.answeredPickerReplyTarget(ctx, state, result.ReplyTo.MessageID)
+	}
 	if resolveReply && existing == nil && result.ReplyTo != nil {
 		var err error
 		if result.ThreadRoot, err = c.replyTargetThread(ctx, state, result.ReplyTo.MessageID); err != nil {
 			return nil, err
 		}
-	}
-	if resolveReply && existing == nil && m.Sender == state.DotMember && result.ReplyTo != nil {
-		result.ReplyTo.MessageID = c.answeredPickerReplyTarget(ctx, state, result.ReplyTo.MessageID)
 	}
 	polls := make(map[networkid.PartID]*database.Message)
 	for _, old := range existing {
