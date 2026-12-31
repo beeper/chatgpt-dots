@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -41,6 +42,7 @@ type egress struct {
 	websocket *http.Transport
 	cookies   *cookiejar.Jar
 	proxyHost string
+	failed    atomic.Bool
 }
 
 func newEgress(proxy *url.URL) *egress {
@@ -66,6 +68,14 @@ func (t *proxyTransport) host() string {
 	return ""
 }
 
+func (t *proxyTransport) isFailed() bool {
+	if t == nil {
+		return false
+	}
+	current := t.current.Load()
+	return current != nil && current.failed.Load()
+}
+
 func (t *proxyTransport) stale() bool {
 	refreshAt := t.refreshAt.Load()
 	return refreshAt != 0 && time.Now().UnixNano() >= refreshAt
@@ -84,8 +94,36 @@ type proxyTransport struct {
 	connector *Connector
 	log       zerolog.Logger
 	current   atomic.Pointer[egress]
-	failed    atomic.Bool
 	refreshAt atomic.Int64
+}
+
+type proxyBody struct {
+	io.ReadCloser
+	egress   *egress
+	log      zerolog.Logger
+	ctx      context.Context
+	host     string
+	path     string
+	closed   atomic.Bool
+	reported atomic.Bool
+}
+
+func (b *proxyBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && !b.closed.Load() && b.ctx.Err() != context.Canceled && b.reported.CompareAndSwap(false, true) {
+		b.egress.failed.Store(true)
+		b.log.Warn().Err(err).
+			Str("proxy_host", b.egress.proxyHost).
+			Str("host", b.host).
+			Str("path", b.path).
+			Msg("ChatGPT transport error")
+	}
+	return n, err
+}
+
+func (b *proxyBody) Close() error {
+	b.closed.Store(true)
+	return b.ReadCloser.Close()
 }
 
 func (t *proxyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -106,7 +144,7 @@ func (t *proxyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	resp, err := transport.RoundTrip(r)
 	if err != nil {
 		if r.Context().Err() != context.Canceled {
-			t.failed.Store(true)
+			current.failed.Store(true)
 			t.log.Warn().Err(err).
 				Str("proxy_host", current.proxyHost).
 				Str("host", r.URL.Host).
@@ -115,9 +153,11 @@ func (t *proxyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		return nil, err
 	}
+	gatewayError := false
 	switch resp.StatusCode {
 	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		t.failed.Store(true)
+		gatewayError = true
+		current.failed.Store(true)
 		t.log.Warn().
 			Int("status", resp.StatusCode).
 			Str("proxy_host", current.proxyHost).
@@ -132,11 +172,23 @@ func (t *proxyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	}
 	current.cookies.SetCookies(r.URL, keep)
+	if !gatewayError && r.Header.Get("Upgrade") == "" && r.Header.Get("Authorization") != "" &&
+		resp.Body != nil && resp.Body != http.NoBody &&
+		r.URL.Path != "/backend-api/estuary/content" && r.URL.Path != "/backend-api/estuary/content/" {
+		resp.Body = &proxyBody{
+			ReadCloser: resp.Body,
+			egress:     current,
+			log:        t.log,
+			ctx:        r.Context(),
+			host:       r.URL.Host,
+			path:       r.URL.Path,
+		}
+	}
 	return resp, nil
 }
 
 func (t *proxyTransport) update(ctx context.Context, reason string) error {
-	if t.failed.Load() {
+	if t.isFailed() {
 		reason = "reconnect"
 	}
 	addr, err := t.connector.bridge.GetProxy(ctx, reason)
@@ -151,7 +203,6 @@ func (t *proxyTransport) update(ctx context.Context, reason string) error {
 		}
 		t.log.Info().Str("reason", reason).Str("proxy_host", proxy.Host).Msg("Using proxy")
 	}
-	t.failed.Store(false)
 	if t.connector.bridge.Config.Proxy.LookupURL != "" {
 		t.refreshAt.Store(time.Now().Add(proxyRefreshInterval).UnixNano())
 	}

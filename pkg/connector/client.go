@@ -355,7 +355,7 @@ func (c *Client) serve(ctx context.Context, api *chatgpt.Client, proxy *proxyTra
 			return false
 		}
 		proxyHost := proxy.host()
-		if failed := proxy.failed.Load(); failed || proxy.stale() {
+		if failed := proxy.isFailed(); failed || proxy.stale() {
 			if proxyErr := proxy.update(ctx, "refresh"); proxyErr != nil {
 				c.login.Log.Warn().Err(proxyErr).Bool("transport_failed", failed).Msg("Could not refresh ChatGPT proxy")
 				if failed {

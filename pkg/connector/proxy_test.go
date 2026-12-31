@@ -54,7 +54,7 @@ func TestProxyTransportMarksFailures(t *testing.T) {
 	if _, err := proxy.RoundTrip(httptest.NewRequest(http.MethodGet, "https://chatgpt.com/", nil)); err == nil {
 		t.Fatal("expected unreachable proxy to fail")
 	}
-	if !proxy.failed.Load() {
+	if !proxy.isFailed() {
 		t.Fatal("transport failure was not recorded")
 	}
 }
