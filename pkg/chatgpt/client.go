@@ -415,7 +415,8 @@ func (c *Client) request(ctx context.Context, method, target, token string, body
 	if streamed {
 		limit = maxStreamedResponseBytes
 	}
-	limited := &io.LimitedReader{R: resp.Body, N: limit}
+	tracked := &bodyReadTracker{r: resp.Body}
+	limited := &io.LimitedReader{R: tracked, N: limit}
 	dec := json.NewDecoder(limited)
 	if streamed {
 		err = stream.decodeJSONStream(dec)
@@ -423,9 +424,28 @@ func (c *Client) request(ctx context.Context, method, target, token string, body
 		err = dec.Decode(out)
 	}
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if tracked.err != nil {
+			return fmt.Errorf("%w; delivery may be unknown", ErrTransport)
+		}
 		return newSchemaError(resp, limited, limit, err)
 	}
 	return nil
+}
+
+type bodyReadTracker struct {
+	r   io.Reader
+	err error
+}
+
+func (b *bodyReadTracker) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && b.err == nil {
+		b.err = err
+	}
+	return n, err
 }
 
 const (
@@ -503,6 +523,9 @@ func (c *Client) refresh(ctx context.Context) error {
 	req.AddCookie(&http.Cookie{Name: "__Secure-next-auth.session-token", Value: c.credentials.SessionToken})
 	resp, err := c.http.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("%w during session renewal; retry when the connection is restored", ErrTransport)
 	}
 	defer resp.Body.Close()
@@ -513,7 +536,14 @@ func (c *Client) refresh(ctx context.Context) error {
 		Access  string `json:"accessToken"`
 		Session string `json:"sessionToken"`
 	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&session) != nil {
+	tracked := &bodyReadTracker{r: resp.Body}
+	if err := json.NewDecoder(io.LimitReader(tracked, 65536)).Decode(&session); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if tracked.err != nil {
+			return fmt.Errorf("%w during session renewal; retry when the connection is restored", ErrTransport)
+		}
 		return errors.New("unexpected ChatGPT session renewal response; retrying")
 	}
 	if session.Access == "" || session.Session == "" {

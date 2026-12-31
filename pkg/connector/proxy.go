@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -132,7 +133,40 @@ func (t *proxyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	}
 	current.cookies.SetCookies(r.URL, keep)
+	if r.Header.Get("Upgrade") == "" && resp.Body != nil {
+		resp.Body = &proxyBody{
+			ReadCloser: resp.Body,
+			transport:  t,
+			ctx:        r.Context(),
+			proxyHost:  current.proxyHost,
+			host:       r.URL.Host,
+			path:       r.URL.Path,
+		}
+	}
 	return resp, nil
+}
+
+type proxyBody struct {
+	io.ReadCloser
+	transport *proxyTransport
+	ctx       context.Context
+	proxyHost string
+	host      string
+	path      string
+	reported  atomic.Bool
+}
+
+func (b *proxyBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && b.ctx.Err() != context.Canceled && b.reported.CompareAndSwap(false, true) {
+		b.transport.failed.Store(true)
+		b.transport.log.Warn().Err(err).
+			Str("proxy_host", b.proxyHost).
+			Str("host", b.host).
+			Str("path", b.path).
+			Msg("ChatGPT transport error")
+	}
+	return n, err
 }
 
 func (t *proxyTransport) update(ctx context.Context, reason string) error {
