@@ -39,6 +39,7 @@ func TestIncomingQuotedReply(t *testing.T) {
 
 func TestOutgoingReplyReconcilesWithoutResending(t *testing.T) {
 	posts := 0
+	reconcilable := false
 	var accepted chatgpt.Message
 	transport := confirmationHTTP(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path == "/backend-api/messaging/rooms/room" {
@@ -64,6 +65,9 @@ func TestOutgoingReplyReconcilesWithoutResending(t *testing.T) {
 			}
 			accepted = chatgpt.Message{ID: "accepted", Sender: "human", Created: time.Now(), RequestID: body.RequestID, ReplyTo: body.ReplyTo, ReplyRootMessageID: "root"}
 			return nil, errors.New("synthetic response loss after acceptance")
+		}
+		if !reconcilable {
+			return nil, errors.New("synthetic lookup failure after response loss")
 		}
 		response := chatgpt.Page{}
 		if r.URL.Query().Get("around") == "original" {
@@ -99,6 +103,7 @@ func TestOutgoingReplyReconcilesWithoutResending(t *testing.T) {
 	}
 	client = login.Client.(*Client)
 	client.api, client.runContext = oldAPI, context.Background()
+	reconcilable = true
 	response, err := client.HandleMatrixMessage(context.Background(), message)
 	if err != nil || response == nil || response.DB.ID != "accepted" || response.DB.ThreadRoot != "" || posts != 1 {
 		t.Fatalf("uncertain reply was resent or not reconciled: %+v %v posts=%d", response, err, posts)

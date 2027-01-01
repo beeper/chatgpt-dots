@@ -28,12 +28,15 @@ import (
 )
 
 const (
-	pollInterval          = 3 * time.Second
-	avatarRefreshInterval = 30 * time.Minute
-	avatarRetryInterval   = 30 * time.Minute
-	dotRecheckInterval    = 5 * time.Minute
-	uncertainSendWindow   = 2 * time.Minute
-	maxMessageAttempts    = 3
+	pollInterval              = 3 * time.Second
+	avatarRefreshInterval     = 30 * time.Minute
+	avatarRetryInterval       = 30 * time.Minute
+	dotRecheckInterval        = 5 * time.Minute
+	uncertainSendWindow       = 2 * time.Minute
+	uncertainReconcileTimeout = 5 * time.Second
+	prepareRetryCooldown      = 30 * time.Second
+	prepareRequestTimeout     = 15 * time.Second
+	maxMessageAttempts        = 3
 )
 
 type Client struct {
@@ -71,6 +74,12 @@ type Client struct {
 	backfillMediaFails map[string]map[string]int
 	backfillCursors    map[string]*cursorHistory
 	connectedAt        time.Time
+	bgWG               sync.WaitGroup
+	viewMu             sync.Mutex
+	viewingRoom        string
+	viewCancel         context.CancelFunc
+	prepareRetryAfter  map[string]time.Time
+	reconciling        atomic.Int32
 }
 
 func (c *Client) Connect(ctx context.Context) {
@@ -221,8 +230,14 @@ func (c *Client) stateVia(err error, proxyHost string) bool {
 	return state.StateEvent == status.StateBadCredentials
 }
 func (c *Client) run(ctx context.Context) {
-	defer close(c.done)
+	defer func() {
+		c.bgWG.Wait()
+		close(c.done)
+	}()
 	c.signalWake = make(chan struct{}, 1)
+	c.viewMu.Lock()
+	c.prepareRetryAfter = make(map[string]time.Time)
+	c.viewMu.Unlock()
 	c.receipts = make(map[string]*receiptState)
 	c.delivered = make(map[string][32]byte)
 	c.deliveredOrder = nil
@@ -316,10 +331,21 @@ func (c *Client) serve(ctx context.Context, api *chatgpt.Client, proxy *proxyTra
 		c.api = api
 		c.connectedAt = time.Now()
 	}
+	c.viewMu.Lock()
+	if c.viewingRoom != "" && c.viewCancel == nil && c.runContext != nil && c.runContext.Err() == nil && c.IsLoggedIn() {
+		c.startViewingLocked(api, c.runContext, c.viewingRoom)
+	}
+	c.viewMu.Unlock()
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
 		c.api = nil
+		c.viewMu.Lock()
+		if c.viewCancel != nil {
+			c.viewCancel()
+			c.viewCancel = nil
+		}
+		c.viewMu.Unlock()
 		c.mu.Unlock()
 	}()
 	streamCtx, stopStream := context.WithCancel(ctx)
@@ -355,7 +381,7 @@ func (c *Client) serve(ctx context.Context, api *chatgpt.Client, proxy *proxyTra
 			return false
 		}
 		proxyHost := proxy.host()
-		if failed := proxy.isFailed(); failed || proxy.stale() {
+		if failed := proxy.isFailed() && c.reconciling.Load() == 0; failed || proxy.stale() {
 			if proxyErr := proxy.update(ctx, "refresh"); proxyErr != nil {
 				c.login.Log.Warn().Err(proxyErr).Bool("transport_failed", failed).Msg("Could not refresh ChatGPT proxy")
 				if failed {
@@ -1565,9 +1591,20 @@ func (c *Client) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMe
 	if err != nil {
 		return nil, errors.New("could not persist send intent; no message sent")
 	}
+	eg, doneReconcile := c.beginReconcilable()
+	defer doneReconcile()
 	m, err := api.Send(ctx, state.Profile.Room, text, requestID, attachments, replyTo)
 	if err != nil {
 		certain := !wasUncertain && isRejection(err)
+		if !certain && ctx.Err() == nil {
+			reconcileCtx, cancelReconcile := context.WithTimeout(ctx, uncertainReconcileTimeout)
+			found, findErr := c.findRequest(reconcileCtx, api, state, requestID, searchFrom)
+			cancelReconcile()
+			if findErr == nil && found != nil && found.ID != "" && found.Sender == state.HumanMember {
+				c.clearProxyFailure(eg)
+				return c.sendResponse(*found, media, runContext), nil
+			}
+		}
 		var httpErr *chatgpt.HTTPError
 		if errors.As(err, &httpErr) && (httpErr.Status == 401 || httpErr.Status == 403) {
 			c.state(err)
@@ -1676,5 +1713,106 @@ func (c *Client) findRequest(ctx context.Context, api *chatgpt.Client, state *Ro
 	return nil, errors.New("cannot reconcile uncertain send: provider pagination repeated; refusing another POST")
 }
 
+func (c *Client) currentEgress() *egress {
+	if proxy := c.proxy.Load(); proxy != nil {
+		return proxy.currentEgress()
+	}
+	return nil
+}
+
+func (c *Client) beginReconcilable() (*egress, func()) {
+	c.reconciling.Add(1)
+	eg := c.currentEgress()
+	return eg, func() {
+		if c.reconciling.Add(-1) == 0 {
+			if proxy := c.proxy.Load(); proxy != nil && proxy.isFailed() {
+				c.requestSync(false)
+			}
+		}
+	}
+}
+
+func (c *Client) clearProxyFailure(e *egress) {
+	if proxy := c.proxy.Load(); proxy != nil {
+		proxy.clearFailed(e)
+	}
+}
+
+func (c *Client) startViewingLocked(api *chatgpt.Client, run context.Context, room string) {
+	viewCtx, cancel := context.WithCancel(run)
+	c.viewCancel = cancel
+	c.bgWG.Add(1)
+	go func() {
+		defer c.bgWG.Done()
+		defer cancel()
+		for {
+			wait := api.RouteRefreshDelay(room)
+			if wait <= 0 {
+				c.viewMu.Lock()
+				retryAt := c.prepareRetryAfter[room]
+				c.viewMu.Unlock()
+				if retryWait := time.Until(retryAt); retryWait > 0 {
+					wait = retryWait
+				} else {
+					prepCtx, prepCancel := context.WithTimeout(viewCtx, prepareRequestTimeout)
+					err := api.PrepareRoom(prepCtx, room)
+					prepCancel()
+					nextDelay := api.RouteRefreshDelay(room)
+					c.viewMu.Lock()
+					if err != nil || nextDelay <= 0 {
+						if c.prepareRetryAfter == nil {
+							c.prepareRetryAfter = make(map[string]time.Time)
+						}
+						c.prepareRetryAfter[room] = time.Now().Add(prepareRetryCooldown)
+					} else {
+						delete(c.prepareRetryAfter, room)
+					}
+					c.viewMu.Unlock()
+					if err != nil && prepCtx.Err() == nil {
+						c.login.Log.Debug().Err(err).Str("room_id", room).Msg("Could not pre-warm ChatGPT Dot room")
+					}
+					wait = max(nextDelay, prepareRetryCooldown)
+				}
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-viewCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}()
+}
+
+func (c *Client) HandleMatrixViewingChat(_ context.Context, msg *bridgev2.MatrixViewingChat) error {
+	c.mu.RLock()
+	api, run := c.api, c.runContext
+	var room string
+	if msg != nil && msg.Portal != nil && msg.Portal.Receiver == c.login.ID {
+		if state := c.meta.Rooms[string(msg.Portal.ID)]; state != nil {
+			room = state.Profile.Room
+		}
+	}
+	c.viewMu.Lock()
+	if room == c.viewingRoom && (room == "" || c.viewCancel != nil) {
+		c.viewMu.Unlock()
+		c.mu.RUnlock()
+		return nil
+	}
+	if c.viewCancel != nil {
+		c.viewCancel()
+		c.viewCancel = nil
+	}
+	c.viewingRoom = room
+	if room != "" && api != nil && run != nil && run.Err() == nil && c.IsLoggedIn() {
+		c.startViewingLocked(api, run, room)
+	}
+	c.viewMu.Unlock()
+	c.mu.RUnlock()
+	return nil
+}
+
 var _ bridgev2.NetworkAPI = (*Client)(nil)
 var _ bridgev2.MembershipHandlingNetworkAPI = (*Client)(nil)
+var _ bridgev2.ChatViewingNetworkAPI = (*Client)(nil)

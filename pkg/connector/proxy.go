@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/beeper/chatgpt-dots/pkg/chatgpt"
 	"github.com/imroc/req/v3"
 	"github.com/rs/zerolog"
 )
@@ -74,6 +75,22 @@ func (t *proxyTransport) isFailed() bool {
 	}
 	current := t.current.Load()
 	return current != nil && current.failed.Load()
+}
+
+func (t *proxyTransport) currentEgress() *egress {
+	if t == nil {
+		return nil
+	}
+	return t.current.Load()
+}
+
+func (t *proxyTransport) clearFailed(e *egress) {
+	if t == nil || e == nil {
+		return
+	}
+	if t.current.Load() == e {
+		e.failed.Store(false)
+	}
 }
 
 func (t *proxyTransport) stale() bool {
@@ -143,7 +160,7 @@ func (t *proxyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	resp, err := transport.RoundTrip(r)
 	if err != nil {
-		if r.Context().Err() != context.Canceled {
+		if r.Context().Err() != context.Canceled && !chatgpt.IsPreparePath(r.URL.Path) {
 			current.failed.Store(true)
 			t.log.Warn().Err(err).
 				Str("proxy_host", current.proxyHost).
@@ -154,16 +171,18 @@ func (t *proxyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	gatewayError := false
-	switch resp.StatusCode {
-	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		gatewayError = true
-		current.failed.Store(true)
-		t.log.Warn().
-			Int("status", resp.StatusCode).
-			Str("proxy_host", current.proxyHost).
-			Str("host", r.URL.Host).
-			Str("path", r.URL.Path).
-			Msg("ChatGPT gateway error")
+	if !chatgpt.IsPreparePath(r.URL.Path) {
+		switch resp.StatusCode {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			gatewayError = true
+			current.failed.Store(true)
+			t.log.Warn().
+				Int("status", resp.StatusCode).
+				Str("proxy_host", current.proxyHost).
+				Str("host", r.URL.Host).
+				Str("path", r.URL.Path).
+				Msg("ChatGPT gateway error")
+		}
 	}
 	var keep []*http.Cookie
 	for _, cookie := range resp.Cookies() {
@@ -172,7 +191,7 @@ func (t *proxyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	}
 	current.cookies.SetCookies(r.URL, keep)
-	if !gatewayError && r.Header.Get("Upgrade") == "" && r.Header.Get("Authorization") != "" &&
+	if !gatewayError && !chatgpt.IsPreparePath(r.URL.Path) && r.Header.Get("Upgrade") == "" && r.Header.Get("Authorization") != "" &&
 		resp.Body != nil && resp.Body != http.NoBody &&
 		r.URL.Path != "/backend-api/estuary/content" && r.URL.Path != "/backend-api/estuary/content/" {
 		resp.Body = &proxyBody{

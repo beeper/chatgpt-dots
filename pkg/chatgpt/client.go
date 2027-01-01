@@ -264,12 +264,29 @@ func (e *HTTPError) Error() string {
 	return message
 }
 
+type routeMode uint8
+
+const (
+	routeNone routeMode = iota
+	routeAttach
+	routePrepare
+	routeSend
+)
+
+type roomRoute struct {
+	token     string
+	expiresAt time.Time
+	refreshAt time.Time
+}
+
 type Client struct {
 	credentials        Credentials
 	Identity           Identity
 	tokenExpires       time.Time
 	http               *http.Client
 	rooms              map[string]bool
+	routes             map[string]roomRoute
+	routeGen           map[string]uint64
 	mu                 sync.RWMutex
 	authMu             sync.Mutex
 	PersistCredentials func(Credentials) error
@@ -280,13 +297,19 @@ func New(c Credentials, transport http.RoundTripper) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{credentials: c, Identity: identity, tokenExpires: identity.Expires, http: &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, rooms: map[string]bool{}}, nil
+	return &Client{credentials: c, Identity: identity, tokenExpires: identity.Expires, http: &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, rooms: map[string]bool{}, routes: map[string]roomRoute{}, routeGen: map[string]uint64{}}, nil
 }
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
 	return c.doAt(ctx, "https://chatgpt.com/backend-api", method, path, body, out)
 }
+func (c *Client) doRoom(ctx context.Context, method, room, path string, mode routeMode, body, out any) error {
+	return c.doAtRoom(ctx, "https://chatgpt.com/backend-api", method, room, path, mode, body, out)
+}
 func (c *Client) doAt(ctx context.Context, origin, method, path string, body, out any) error {
-	err := c.attempt(ctx, origin, method, path, body, out)
+	return c.doAtRoom(ctx, origin, method, "", path, routeNone, body, out)
+}
+func (c *Client) doAtRoom(ctx context.Context, origin, method, room, path string, mode routeMode, body, out any) error {
+	err := c.attempt(ctx, origin, method, room, path, mode, body, out)
 	var httpErr *HTTPError
 	if method != http.MethodGet || !errors.As(err, &httpErr) || httpErr.Status < http.StatusBadGateway || httpErr.Status > http.StatusGatewayTimeout {
 		return err
@@ -298,7 +321,7 @@ func (c *Client) doAt(ctx context.Context, origin, method, path string, body, ou
 		return err
 	case <-timer.C:
 	}
-	return c.attempt(ctx, origin, method, path, body, out)
+	return c.attempt(ctx, origin, method, room, path, mode, body, out)
 }
 func (c *Client) expiresLocked() time.Time {
 	if !c.tokenExpires.IsZero() {
@@ -331,23 +354,26 @@ func (c *Client) refreshAccessToken(ctx context.Context, failedToken string) (st
 	}
 	return c.credentials.AccessToken, nil
 }
-func (c *Client) attempt(ctx context.Context, origin, method, path string, body, out any) error {
+func (c *Client) attempt(ctx context.Context, origin, method, room, path string, mode routeMode, body, out any) error {
 	token, err := c.ensureAccessToken(ctx)
 	if err != nil {
 		return err
 	}
-	err = c.request(ctx, method, origin+path, token, body, out)
+	err = c.requestRoom(ctx, method, origin+path, token, room, mode, body, out)
 	var authError *HTTPError
 	if errors.As(err, &authError) && authError.Status == 401 {
 		token, err = c.refreshAccessToken(ctx, token)
 		if err != nil {
 			return err
 		}
-		err = c.request(ctx, method, origin+path, token, body, out)
+		err = c.requestRoom(ctx, method, origin+path, token, room, mode, body, out)
 	}
 	return err
 }
 func (c *Client) request(ctx context.Context, method, target, token string, body, out any) error {
+	return c.requestRoom(ctx, method, target, token, "", routeNone, body, out)
+}
+func (c *Client) requestRoom(ctx context.Context, method, target, token, room string, mode routeMode, body, out any) error {
 	var reader io.Reader
 	contentType := "application/json"
 	if raw, ok := body.(*multipartPayload); ok {
@@ -368,6 +394,14 @@ func (c *Client) request(ctx context.Context, method, target, token string, body
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("ChatGPT-Account-Id", c.Identity.Account)
 	req.Header.Set("X-OpenAI-Expected-Account-Id", c.Identity.Account)
+	var prepGen uint64
+	if room != "" && mode != routeNone {
+		route, gen := c.beginRouteRequest(room, mode)
+		prepGen = gen
+		if route != "" {
+			req.Header.Set("X-OpenAI-Thread-Route", route)
+		}
+	}
 	if !isStream {
 		req.Header.Set("Content-Type", contentType)
 	}
@@ -383,6 +417,9 @@ func (c *Client) request(ctx context.Context, method, target, token string, body
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
+		if room != "" && mode == routeSend {
+			c.replaceThreadRoute(room, "")
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -394,6 +431,18 @@ func (c *Client) request(ctx context.Context, method, target, token string, body
 			_ = resp.Body.Close()
 		}
 	}()
+	if room != "" {
+		switch mode {
+		case routeSend:
+			if resp.StatusCode != http.StatusUnauthorized {
+				c.replaceThreadRoute(room, resp.Header.Get("X-OpenAI-Thread-Route"))
+			}
+		case routePrepare:
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 || resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusServiceUnavailable {
+				c.storePreparedRoute(room, prepGen, resp.Header.Get("X-OpenAI-Thread-Route"))
+			}
+		}
+	}
 	if isStream {
 		if resp.StatusCode != http.StatusOK {
 			return newHTTPError(resp)
@@ -465,7 +514,152 @@ const (
 	maxResponseBytes          = 4 << 20
 	maxStreamedResponseBytes  = 64 << 20
 	unavailableReadRetryDelay = time.Second
+	routeRefreshLead          = time.Minute
+	fallbackRouteTTL          = 5 * time.Minute
+	maxThreadRouteLen         = 1024
+	maxUnixSeconds            = 1e11
 )
+
+func IsPreparePath(path string) bool {
+	return strings.HasPrefix(path, "/backend-api/messaging/rooms/") && strings.HasSuffix(path, "/aeon/prepare")
+}
+
+func parseJWTUnixSeconds(claims map[string]json.RawMessage, key string) int64 {
+	raw, ok := claims[key]
+	if !ok {
+		return 0
+	}
+	var sec int64
+	if err := json.Unmarshal(raw, &sec); err != nil || sec <= 0 || sec > maxUnixSeconds {
+		return 0
+	}
+	return sec
+}
+
+func parseThreadRoute(token string, now time.Time) (roomRoute, bool) {
+	if token == "" || len(token) > maxThreadRouteLen || strings.ContainsAny(token, "\r\n") {
+		return roomRoute{}, false
+	}
+	expiresAt := now.Add(fallbackRouteTTL)
+	refreshAt := expiresAt.Add(-routeRefreshLead)
+	if parts := strings.Split(token, "."); len(parts) >= 2 {
+		if raw, err := base64.RawURLEncoding.DecodeString(parts[1]); err == nil {
+			var claims map[string]json.RawMessage
+			if json.Unmarshal(raw, &claims) == nil {
+				exp := parseJWTUnixSeconds(claims, "exp")
+				prepExp := parseJWTUnixSeconds(claims, "prepared_context_expires_at")
+				effectiveExp := exp
+				if prepExp > 0 && (effectiveExp == 0 || prepExp < effectiveExp) {
+					effectiveExp = prepExp
+				}
+				if effectiveExp > 0 {
+					expiresAt = time.Unix(effectiveExp, 0)
+				}
+				if prepExp > 0 {
+					refreshAt = expiresAt.Add(-routeRefreshLead)
+				} else if expiresAt.Before(now.Add(fallbackRouteTTL)) {
+					refreshAt = expiresAt.Add(-routeRefreshLead)
+				}
+			}
+		}
+	}
+	if !now.Before(expiresAt) {
+		return roomRoute{}, false
+	}
+	return roomRoute{token: token, expiresAt: expiresAt, refreshAt: refreshAt}, true
+}
+
+func (c *Client) beginRouteRequest(room string, mode routeMode) (string, uint64) {
+	now := time.Now()
+	if mode == routeSend {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.routeGen == nil {
+			c.routeGen = map[string]uint64{}
+		}
+		c.routeGen[room]++
+		gen := c.routeGen[room]
+		if route, ok := c.routes[room]; ok && now.Before(route.expiresAt) {
+			return route.token, gen
+		}
+		return "", gen
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	gen := c.routeGen[room]
+	if route, ok := c.routes[room]; ok && now.Before(route.expiresAt) {
+		return route.token, gen
+	}
+	return "", gen
+}
+
+func (c *Client) RouteRefreshDelay(room string) time.Duration {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	route, ok := c.routes[room]
+	if !ok {
+		return 0
+	}
+	if wait := time.Until(route.refreshAt); wait > 0 {
+		return wait
+	}
+	return 0
+}
+
+func (c *Client) HasFreshRoute(room string) bool {
+	return c.RouteRefreshDelay(room) > 0
+}
+
+func (c *Client) replaceThreadRoute(room, token string) {
+	route, ok := parseThreadRoute(token, time.Now())
+	c.mu.Lock()
+	if c.routeGen == nil {
+		c.routeGen = map[string]uint64{}
+	}
+	c.routeGen[room]++
+	if !ok {
+		delete(c.routes, room)
+	} else {
+		if c.routes == nil {
+			c.routes = map[string]roomRoute{}
+		}
+		c.routes[room] = route
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) storePreparedRoute(room string, expectedGen uint64, token string) {
+	route, ok := parseThreadRoute(token, time.Now())
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	if c.routeGen[room] == expectedGen {
+		if c.routes == nil {
+			c.routes = map[string]roomRoute{}
+		}
+		c.routes[room] = route
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) PrepareRoom(ctx context.Context, room string) error {
+	c.mu.RLock()
+	verified := c.rooms[room]
+	c.mu.RUnlock()
+	if !verified {
+		return errors.New("refusing unverified Dot room")
+	}
+	if c.HasFreshRoute(room) {
+		return nil
+	}
+	err := c.doRoom(ctx, http.MethodPost, room, "/messaging/rooms/"+url.PathEscape(room)+"/aeon/prepare", routePrepare, nil, nil)
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) && (httpErr.Status == http.StatusConflict || httpErr.Status == http.StatusServiceUnavailable) {
+		return nil
+	}
+	return err
+}
 
 type SchemaError struct {
 	Path          string
@@ -611,7 +805,7 @@ func (c *Client) Discover(ctx context.Context) ([]Profile, error) {
 }
 func (c *Client) Verify(ctx context.Context, p Profile) (*Room, error) {
 	var r Room
-	if err := c.do(ctx, "GET", "/messaging/rooms/"+url.PathEscape(p.Room), nil, &r); err != nil {
+	if err := c.doRoom(ctx, "GET", p.Room, "/messaging/rooms/"+url.PathEscape(p.Room), routeAttach, nil, &r); err != nil {
 		return nil, fmt.Errorf("verifying the Dot room: %w", err)
 	}
 	if r.Type != "DM" || r.Source != "chatgpt:messaging" || r.ID != p.Room || r.Aeon != p.ID {
@@ -641,7 +835,7 @@ func (c *Client) LoadLatest(ctx context.Context, r *Room) error {
 			Created time.Time `json:"created_at"`
 		} `json:"items"`
 	}
-	if err := c.do(ctx, "GET", "/messaging/rooms/"+url.PathEscape(r.ID)+"/messages?limit=1", nil, &baseline); err != nil {
+	if err := c.doRoom(ctx, "GET", r.ID, "/messaging/rooms/"+url.PathEscape(r.ID)+"/messages?limit=1", routeAttach, nil, &baseline); err != nil {
 		return fmt.Errorf("reading the Dot message baseline: %w", err)
 	}
 	r.Latest = baseline.Items
@@ -668,7 +862,7 @@ func (c *Client) messagesPage(ctx context.Context, room, cursorKey, cursor strin
 		query.Set(cursorKey, cursor)
 	}
 	var page Page
-	err := c.do(ctx, "GET", "/messaging/rooms/"+url.PathEscape(room)+"/messages?"+query.Encode(), nil, &page)
+	err := c.doRoom(ctx, "GET", room, "/messaging/rooms/"+url.PathEscape(room)+"/messages?"+query.Encode(), routeAttach, nil, &page)
 	return &page, err
 }
 func (c *Client) Send(ctx context.Context, room, text, requestID string, attachments []FileReference, replyTo string) (*Message, error) {
@@ -693,7 +887,7 @@ func (c *Client) Send(ctx context.Context, room, text, requestID string, attachm
 		body.ReplyTo = &ReplyTarget{MessageID: replyTo}
 	}
 	var m Message
-	err := c.do(ctx, "POST", "/messaging/rooms/"+url.PathEscape(room)+"/messages", body, &m)
+	err := c.doRoom(ctx, "POST", room, "/messaging/rooms/"+url.PathEscape(room)+"/messages", routeSend, body, &m)
 	if err == nil && (m.ID == "" || m.RequestID != requestID) {
 		err = errors.New("send response missing matching remote message identity; delivery unknown")
 	}
