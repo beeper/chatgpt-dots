@@ -239,15 +239,25 @@ func (c *Client) deliverTyping(ctx context.Context, d *typingDispatcher, upd typ
 		return
 	}
 	var cancel context.CancelFunc
+	release := func() {
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+	}
 	evt := &nativeTyping{Typing: simplevent.Typing{EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventTyping, PortalKey: c.key(state), Sender: bridgev2.EventSender{Sender: c.dotID(state)}}, Type: bridgev2.TypingTypeText}, expires: expires}
 	evt.MutateContextFunc = func(context.Context) context.Context {
 		var tctx context.Context
 		tctx, cancel = context.WithTimeout(baseCtx, 5*time.Second)
 		return tctx
 	}
+	evt.PostHandleFunc = func(context.Context, *bridgev2.Portal) {
+		release()
+	}
 	if !expires.IsZero() {
 		evt.PreHandleWithResultFunc = func(context.Context, *bridgev2.Portal) *bridgev2.EventHandlingResult {
 			if !time.Now().Before(expires) || !d.isCurrent(room, upd.seq) {
+				release()
 				res := bridgev2.EventHandlingResultIgnored
 				return &res
 			}
@@ -255,9 +265,6 @@ func (c *Client) deliverTyping(ctx context.Context, d *typingDispatcher, upd typ
 		}
 	}
 	c.login.QueueRemoteEvent(evt)
-	if cancel != nil {
-		cancel()
-	}
 }
 
 func (c *Client) readReceipt(ctx context.Context, api *chatgpt.Client, state *RoomState) (*receiptState, error) {

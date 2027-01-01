@@ -78,7 +78,7 @@ type Client struct {
 	viewMu             sync.Mutex
 	viewingRoom        string
 	viewCancel         context.CancelFunc
-	prepareRetryAt     atomic.Int64
+	prepareRetryAfter  map[string]time.Time
 	reconciling        atomic.Int32
 }
 
@@ -235,6 +235,9 @@ func (c *Client) run(ctx context.Context) {
 		close(c.done)
 	}()
 	c.signalWake = make(chan struct{}, 1)
+	c.viewMu.Lock()
+	c.prepareRetryAfter = make(map[string]time.Time)
+	c.viewMu.Unlock()
 	c.receipts = make(map[string]*receiptState)
 	c.delivered = make(map[string][32]byte)
 	c.deliveredOrder = nil
@@ -1745,17 +1748,30 @@ func (c *Client) startViewingLocked(api *chatgpt.Client, run context.Context, ro
 		for {
 			wait := api.RouteRefreshDelay(room)
 			if wait <= 0 {
-				if retryWait := time.Until(time.Unix(0, c.prepareRetryAt.Load())); retryWait > 0 {
+				c.viewMu.Lock()
+				retryAt := c.prepareRetryAfter[room]
+				c.viewMu.Unlock()
+				if retryWait := time.Until(retryAt); retryWait > 0 {
 					wait = retryWait
 				} else {
 					prepCtx, prepCancel := context.WithTimeout(viewCtx, prepareRequestTimeout)
 					err := api.PrepareRoom(prepCtx, room)
 					prepCancel()
-					c.prepareRetryAt.Store(time.Now().Add(prepareRetryCooldown).UnixNano())
+					nextDelay := api.RouteRefreshDelay(room)
+					c.viewMu.Lock()
+					if err != nil || nextDelay <= 0 {
+						if c.prepareRetryAfter == nil {
+							c.prepareRetryAfter = make(map[string]time.Time)
+						}
+						c.prepareRetryAfter[room] = time.Now().Add(prepareRetryCooldown)
+					} else {
+						delete(c.prepareRetryAfter, room)
+					}
+					c.viewMu.Unlock()
 					if err != nil && prepCtx.Err() == nil {
 						c.login.Log.Debug().Err(err).Str("room_id", room).Msg("Could not pre-warm ChatGPT Dot room")
 					}
-					wait = max(api.RouteRefreshDelay(room), prepareRetryCooldown)
+					wait = max(nextDelay, prepareRetryCooldown)
 				}
 			}
 			timer := time.NewTimer(wait)
