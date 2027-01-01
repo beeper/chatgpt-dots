@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/beeper/chatgpt-dots/pkg/chatgpt"
@@ -55,17 +56,99 @@ func (c *Client) requestRefresh(room, messageID string, changed bool) {
 	c.requestSync(false)
 }
 
+type typingUpdate struct {
+	state   *RoomState
+	expires time.Time
+	seq     uint64
+}
+
+type typingDispatcher struct {
+	mu      sync.Mutex
+	pending map[string]typingUpdate
+	seq     map[string]uint64
+	stopped bool
+	wake    chan struct{}
+	done    chan struct{}
+}
+
+func (c *Client) startTypingDispatcher(ctx context.Context) *typingDispatcher {
+	d := &typingDispatcher{
+		pending: make(map[string]typingUpdate),
+		seq:     make(map[string]uint64),
+		wake:    make(chan struct{}, 1),
+		done:    make(chan struct{}),
+	}
+	go func() {
+		defer close(d.done)
+		for {
+			d.mu.Lock()
+			var batch []typingUpdate
+			for room, upd := range d.pending {
+				batch = append(batch, upd)
+				delete(d.pending, room)
+			}
+			stopped := d.stopped
+			d.mu.Unlock()
+			for _, upd := range batch {
+				if stopped && !upd.expires.IsZero() {
+					continue
+				}
+				c.deliverTyping(ctx, d, upd)
+			}
+			if stopped {
+				return
+			}
+			<-d.wake
+		}
+	}()
+	return d
+}
+
+func (d *typingDispatcher) set(state *RoomState, expires time.Time) {
+	room := state.Profile.Room
+	d.mu.Lock()
+	if !d.stopped {
+		d.seq[room]++
+		d.pending[room] = typingUpdate{state: state, expires: expires, seq: d.seq[room]}
+	}
+	d.mu.Unlock()
+	select {
+	case d.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (d *typingDispatcher) isCurrent(room string, seq uint64) bool {
+	d.mu.Lock()
+	current := !d.stopped && d.seq[room] == seq
+	d.mu.Unlock()
+	return current
+}
+
+func (d *typingDispatcher) stop() {
+	d.mu.Lock()
+	d.stopped = true
+	d.mu.Unlock()
+	select {
+	case d.wake <- struct{}{}:
+	default:
+	}
+	<-d.done
+}
+
 func (c *Client) streamSignals(ctx context.Context, api *chatgpt.Client) {
 	active := make(map[string]*RoomState)
+	typing := c.startTypingDispatcher(ctx)
 	clear := func() {
-		clearCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
 		for _, state := range active {
-			c.sendTyping(clearCtx, state, 0)
+			typing.set(state, time.Time{})
 		}
 		clear(active)
 	}
-	defer clear()
+	defer func() {
+		clear()
+		typing.stop()
+	}()
 	delay := time.Second
 	for ctx.Err() == nil {
 		started := time.Now()
@@ -94,14 +177,15 @@ func (c *Client) streamSignals(ctx context.Context, api *chatgpt.Client) {
 				}
 				if timeout > 0 {
 					active[signal.Payload.Room] = state
+					typing.set(state, time.Now().Add(timeout))
 				} else {
 					delete(active, signal.Payload.Room)
+					typing.set(state, time.Time{})
 				}
-				c.sendTyping(ctx, state, timeout)
 			case "calpico-message-add":
 				if signal.Payload.Message.Member == state.DotMember {
 					delete(active, signal.Payload.Room)
-					c.sendTyping(ctx, state, 0)
+					typing.set(state, time.Time{})
 				}
 				c.requestRefresh(signal.Payload.Room, signal.Payload.Message.ID, false)
 			case "calpico-message-update", "calpico-message-task-associated":
@@ -142,12 +226,38 @@ func (c *Client) streamSignals(ctx context.Context, api *chatgpt.Client) {
 	}
 }
 
-func (c *Client) sendTyping(ctx context.Context, state *RoomState, timeout time.Duration) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	evt := &nativeTyping{Typing: simplevent.Typing{EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventTyping, PortalKey: c.key(state), Sender: bridgev2.EventSender{Sender: c.dotID(state)}}, Type: bridgev2.TypingTypeText}, expires: time.Now().Add(timeout)}
-	evt.MutateContextFunc = func(context.Context) context.Context { return ctx }
+func (c *Client) deliverTyping(ctx context.Context, d *typingDispatcher, upd typingUpdate) {
+	state, expires := upd.state, upd.expires
+	room := state.Profile.Room
+	if !expires.IsZero() && (!time.Now().Before(expires) || !d.isCurrent(room, upd.seq)) {
+		return
+	}
+	baseCtx := ctx
+	if expires.IsZero() {
+		baseCtx = context.WithoutCancel(ctx)
+	} else if ctx.Err() != nil {
+		return
+	}
+	var cancel context.CancelFunc
+	evt := &nativeTyping{Typing: simplevent.Typing{EventMeta: simplevent.EventMeta{Type: bridgev2.RemoteEventTyping, PortalKey: c.key(state), Sender: bridgev2.EventSender{Sender: c.dotID(state)}}, Type: bridgev2.TypingTypeText}, expires: expires}
+	evt.MutateContextFunc = func(context.Context) context.Context {
+		var tctx context.Context
+		tctx, cancel = context.WithTimeout(baseCtx, 5*time.Second)
+		return tctx
+	}
+	if !expires.IsZero() {
+		evt.PreHandleWithResultFunc = func(context.Context, *bridgev2.Portal) *bridgev2.EventHandlingResult {
+			if !time.Now().Before(expires) || !d.isCurrent(room, upd.seq) {
+				res := bridgev2.EventHandlingResultIgnored
+				return &res
+			}
+			return nil
+		}
+	}
 	c.login.QueueRemoteEvent(evt)
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (c *Client) readReceipt(ctx context.Context, api *chatgpt.Client, state *RoomState) (*receiptState, error) {

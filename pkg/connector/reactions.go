@@ -73,7 +73,19 @@ func (c *Client) HandleMatrixReaction(ctx context.Context, msg *bridgev2.MatrixR
 		return nil, err
 	}
 	defer finish()
+	eg, doneReconcile := c.beginReconcilable()
+	defer doneReconcile()
 	if err = api.SetReaction(ctx, state.Profile.Room, string(msg.TargetMessage.ID), &pre.Emoji); err != nil {
+		if !isRejection(err) && ctx.Err() == nil {
+			reconcileCtx, cancelReconcile := context.WithTimeout(ctx, uncertainReconcileTimeout)
+			current, reconcileErr := api.Message(reconcileCtx, state.Profile.Room, string(msg.TargetMessage.ID))
+			cancelReconcile()
+			if reconcileErr == nil && current.Reactions[state.HumanMember] == pre.Emoji {
+				c.clearProxyFailure(eg)
+				c.requestRefresh(state.Profile.Room, string(msg.TargetMessage.ID), true)
+				return &database.Reaction{Emoji: pre.Emoji}, nil
+			}
+		}
 		c.logReactionFailure(ctx, err, "add_reaction", pre.Emoji, msg.TargetMessage)
 		return nil, wrapSendError(err, isRejection(err))
 	}
@@ -105,7 +117,19 @@ func (c *Client) HandleMatrixReactionRemove(ctx context.Context, msg *bridgev2.M
 		c.requestRefresh(state.Profile.Room, string(target.MessageID), true)
 		return nil
 	}
+	eg, doneReconcile := c.beginReconcilable()
+	defer doneReconcile()
 	if err = api.SetReaction(ctx, state.Profile.Room, string(target.MessageID), nil); err != nil {
+		if !isRejection(err) && ctx.Err() == nil {
+			reconcileCtx, cancelReconcile := context.WithTimeout(ctx, uncertainReconcileTimeout)
+			current, reconcileErr := api.Message(reconcileCtx, state.Profile.Room, string(target.MessageID))
+			cancelReconcile()
+			if reconcileErr == nil && current.Reactions[state.HumanMember] != target.Emoji {
+				c.clearProxyFailure(eg)
+				c.requestRefresh(state.Profile.Room, string(target.MessageID), true)
+				return nil
+			}
+		}
 		c.logReactionFailure(ctx, err, "remove_reaction", target.Emoji, nil)
 		return wrapSendError(err, isRejection(err))
 	}

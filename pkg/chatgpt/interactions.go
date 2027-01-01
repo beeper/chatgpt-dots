@@ -33,7 +33,7 @@ func (c *Client) Replies(ctx context.Context, room, root, before string) (*Page,
 		query.Set("before", before)
 	}
 	var page Page
-	err := c.do(ctx, http.MethodGet, "/messaging/rooms/"+url.PathEscape(room)+"/messages?"+query.Encode(), nil, &page)
+	err := c.doRoom(ctx, http.MethodGet, room, "/messaging/rooms/"+url.PathEscape(room)+"/messages?"+query.Encode(), routeAttach, nil, &page)
 	return &page, err
 }
 
@@ -50,7 +50,7 @@ func (c *Client) MessageAndPrevious(ctx context.Context, room, messageID string)
 	}
 	query := url.Values{"limit": {"32"}, "around": {messageID}}
 	var page Page
-	if err := c.do(ctx, http.MethodGet, "/messaging/rooms/"+url.PathEscape(room)+"/messages?"+query.Encode(), nil, &page); err != nil {
+	if err := c.doRoom(ctx, http.MethodGet, room, "/messaging/rooms/"+url.PathEscape(room)+"/messages?"+query.Encode(), routeAttach, nil, &page); err != nil {
 		return nil, "", err
 	}
 	sort.SliceStable(page.Items, func(i, j int) bool { return page.Items[i].Created.Before(page.Items[j].Created) })
@@ -125,7 +125,7 @@ func (c *Client) AnswerOptionPicker(ctx context.Context, room, messageID, reques
 		"message_metadata":  map[string]any{"option_picker": map[string]any{"selection": selection}},
 	}
 	var m Message
-	err := c.request(ctx, http.MethodPost, "https://chatgpt.com/backend-api/messaging/rooms/"+url.PathEscape(room)+"/messages", c.currentAccessToken(), body, &m)
+	err := c.requestRoom(ctx, http.MethodPost, "https://chatgpt.com/backend-api/messaging/rooms/"+url.PathEscape(room)+"/messages", c.currentAccessToken(), room, routeSend, body, &m)
 	if err == nil && (m.ID == "" || m.RequestID != requestID) {
 		err = errors.New("ChatGPT did not return the selection message")
 	}

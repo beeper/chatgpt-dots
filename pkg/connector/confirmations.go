@@ -529,7 +529,18 @@ func (c *Client) answerOptionPicker(ctx context.Context, api *chatgpt.Client, ro
 	}
 	requestID := uuid.NewSHA1(uuid.NameSpaceURL, []byte(string(c.login.ID)+"\x00"+string(eventID))).String()
 	uncertain, err := c.submitDecision(ctx, key, ConfirmationAction{EventID: eventID, Action: command}, func() (bool, error) {
+		eg, doneReconcile := c.beginReconcilable()
+		defer doneReconcile()
 		sent, err := api.AnswerOptionPicker(ctx, room.Profile.Room, string(target.ID), requestID, picker.Options[choice], choice)
+		if err != nil && !isRejection(err) && ctx.Err() == nil {
+			reconcileCtx, cancelReconcile := context.WithTimeout(ctx, uncertainReconcileTimeout)
+			found, findErr := c.findReplyRequest(reconcileCtx, api, room, requestID, string(target.ID))
+			cancelReconcile()
+			if findErr == nil && found != nil && found.ID != "" && found.Sender == room.HumanMember {
+				c.clearProxyFailure(eg)
+				return true, nil
+			}
+		}
 		return err == nil && sent.Sender == room.HumanMember, err
 	})
 	if err != nil {

@@ -50,7 +50,7 @@ func (c *Client) RoomSignals(ctx context.Context, p Profile) (*Room, error) {
 		return nil, errors.New("refusing unverified Dot room")
 	}
 	var room Room
-	if err := c.do(ctx, "GET", "/messaging/rooms/"+url.PathEscape(p.Room), nil, &room); err != nil {
+	if err := c.doRoom(ctx, "GET", p.Room, "/messaging/rooms/"+url.PathEscape(p.Room), routeAttach, nil, &room); err != nil {
 		return nil, err
 	}
 	if room.ID != p.Room || room.Aeon != p.ID || room.Type != "DM" || room.Source != "chatgpt:messaging" {
