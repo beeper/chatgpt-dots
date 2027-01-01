@@ -89,6 +89,15 @@ func (c *Client) clearInFlight(flight *inFlightSend) {
 	c.mu.Unlock()
 }
 
+func (c *Client) inFlightRequestID(room string) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.inFlight != nil && c.inFlight.room == room {
+		return c.inFlight.requestID
+	}
+	return ""
+}
+
 func (c *Client) resolveInFlight(room string, m chatgpt.Message) {
 	if m.ID == "" || m.RequestID == "" {
 		return
@@ -846,40 +855,18 @@ func (c *Client) poll(ctx context.Context, api *chatgpt.Client) (err error) {
 				after = resume
 			}
 		}
-		c.mu.RLock()
-		var pendingIDs []string
-		inFlightID := ""
-		if c.inFlight != nil && c.inFlight.room == state.Profile.Room {
-			inFlightID = c.inFlight.requestID
-		}
-		for requestID, pending := range c.meta.Pending {
-			if pending.Room == state.Profile.Room && !pending.KnownUnsent {
-				if requestID == inFlightID {
-					pendingIDs = append([]string{requestID}, pendingIDs...)
-				} else {
-					pendingIDs = append(pendingIDs, requestID)
-				}
-			}
-		}
-		c.mu.RUnlock()
 		searchFrom := after
 		if !full && len(state.Overlap) > 0 {
 			searchFrom = state.Overlap[0]
 		}
-		for _, requestID := range pendingIDs {
-			m, err := c.findRequest(ctx, api, state, requestID, searchFrom)
-			if err != nil {
-				return err
-			}
-			if m != nil {
+		if inFlightID := c.inFlightRequestID(state.Profile.Room); inFlightID != "" {
+			if m, err := c.findRequest(ctx, api, state, inFlightID, searchFrom); err == nil && m != nil {
 				if err = c.deliverMedia(ctx, state, *m, searchFrom); err != nil {
 					if !onlyMediaRetries(err) {
 						return err
 					}
 					pending = errors.Join(pending, err)
 				}
-			} else if err = c.expireUncertainSend(ctx, state, requestID); err != nil {
-				return err
 			}
 		}
 		for id, retry := range state.Media {
@@ -918,6 +905,30 @@ func (c *Client) poll(ctx context.Context, api *chatgpt.Client) (err error) {
 					return err
 				}
 				pending = errors.Join(pending, err)
+			}
+		}
+		c.mu.RLock()
+		var pendingIDs []string
+		for requestID, pending := range c.meta.Pending {
+			if pending.Room == state.Profile.Room && !pending.KnownUnsent {
+				pendingIDs = append(pendingIDs, requestID)
+			}
+		}
+		c.mu.RUnlock()
+		for _, requestID := range pendingIDs {
+			m, err := c.findRequest(ctx, api, state, requestID, searchFrom)
+			if err != nil {
+				return err
+			}
+			if m != nil {
+				if err = c.deliverMedia(ctx, state, *m, searchFrom); err != nil {
+					if !onlyMediaRetries(err) {
+						return err
+					}
+					pending = errors.Join(pending, err)
+				}
+			} else if err = c.expireUncertainSend(ctx, state, requestID); err != nil {
+				return err
 			}
 		}
 		if err := c.pollMessages(ctx, api, state, after, full); err != nil {
