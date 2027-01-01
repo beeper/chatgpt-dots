@@ -71,6 +71,42 @@ type Client struct {
 	backfillMediaFails map[string]map[string]int
 	backfillCursors    map[string]*cursorHistory
 	connectedAt        time.Time
+	inFlight           *inFlightSend
+}
+
+type inFlightSend struct {
+	requestID string
+	room      string
+	cancel    context.CancelFunc
+	resolved  chan chatgpt.Message
+}
+
+func (c *Client) clearInFlight(flight *inFlightSend) {
+	c.mu.Lock()
+	if c.inFlight == flight {
+		c.inFlight = nil
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) resolveInFlight(room string, m chatgpt.Message) {
+	if m.ID == "" || m.RequestID == "" {
+		return
+	}
+	c.mu.Lock()
+	flight := c.inFlight
+	if flight == nil || flight.room != room || flight.requestID != m.RequestID {
+		c.mu.Unlock()
+		return
+	}
+	c.inFlight = nil
+	select {
+	case flight.resolved <- m:
+	default:
+	}
+	cancel := flight.cancel
+	c.mu.Unlock()
+	cancel()
 }
 
 func (c *Client) Connect(ctx context.Context) {
@@ -800,6 +836,52 @@ func (c *Client) poll(ctx context.Context, api *chatgpt.Client) (err error) {
 				c.login.Log.Warn().Err(profileErr).Msg("Could not refresh ChatGPT profiles")
 			}
 		}
+		after := state.Cursor
+		if recheck && len(state.Overlap) > 0 {
+			after = state.Overlap[0]
+		}
+		if full {
+			after = state.Baseline
+			if resume := c.rescanAfter[state.Profile.Room]; resume != "" {
+				after = resume
+			}
+		}
+		c.mu.RLock()
+		var pendingIDs []string
+		inFlightID := ""
+		if c.inFlight != nil && c.inFlight.room == state.Profile.Room {
+			inFlightID = c.inFlight.requestID
+		}
+		for requestID, pending := range c.meta.Pending {
+			if pending.Room == state.Profile.Room && !pending.KnownUnsent {
+				if requestID == inFlightID {
+					pendingIDs = append([]string{requestID}, pendingIDs...)
+				} else {
+					pendingIDs = append(pendingIDs, requestID)
+				}
+			}
+		}
+		c.mu.RUnlock()
+		searchFrom := after
+		if !full && len(state.Overlap) > 0 {
+			searchFrom = state.Overlap[0]
+		}
+		for _, requestID := range pendingIDs {
+			m, err := c.findRequest(ctx, api, state, requestID, searchFrom)
+			if err != nil {
+				return err
+			}
+			if m != nil {
+				if err = c.deliverMedia(ctx, state, *m, searchFrom); err != nil {
+					if !onlyMediaRetries(err) {
+						return err
+					}
+					pending = errors.Join(pending, err)
+				}
+			} else if err = c.expireUncertainSend(ctx, state, requestID); err != nil {
+				return err
+			}
+		}
 		for id, retry := range state.Media {
 			if time.Now().Before(retry.Next) {
 				continue
@@ -836,44 +918,6 @@ func (c *Client) poll(ctx context.Context, api *chatgpt.Client) (err error) {
 					return err
 				}
 				pending = errors.Join(pending, err)
-			}
-		}
-		after := state.Cursor
-		if recheck && len(state.Overlap) > 0 {
-			after = state.Overlap[0]
-		}
-		if full {
-			after = state.Baseline
-			if resume := c.rescanAfter[state.Profile.Room]; resume != "" {
-				after = resume
-			}
-		}
-		c.mu.RLock()
-		var pendingIDs []string
-		for requestID, pending := range c.meta.Pending {
-			if pending.Room == state.Profile.Room && !pending.KnownUnsent {
-				pendingIDs = append(pendingIDs, requestID)
-			}
-		}
-		c.mu.RUnlock()
-		searchFrom := after
-		if !full && len(state.Overlap) > 0 {
-			searchFrom = state.Overlap[0]
-		}
-		for _, requestID := range pendingIDs {
-			m, err := c.findRequest(ctx, api, state, requestID, searchFrom)
-			if err != nil {
-				return err
-			}
-			if m != nil {
-				if err = c.deliverMedia(ctx, state, *m, searchFrom); err != nil {
-					if !onlyMediaRetries(err) {
-						return err
-					}
-					pending = errors.Join(pending, err)
-				}
-			} else if err = c.expireUncertainSend(ctx, state, requestID); err != nil {
-				return err
 			}
 		}
 		if err := c.pollMessages(ctx, api, state, after, full); err != nil {
@@ -1192,6 +1236,7 @@ func (c *Client) deliver(ctx context.Context, state *RoomState, m chatgpt.Messag
 		sender.Sender = c.dotID(state)
 	} else if m.Sender == state.HumanMember {
 		sender = bridgev2.EventSender{Sender: c.GetUserID(), SenderLogin: c.login.ID, IsFromMe: true}
+		c.resolveInFlight(state.Profile.Room, m)
 	} else {
 		return messageError{errors.New("message from an unverified Dot room member")}
 	}
@@ -1565,9 +1610,33 @@ func (c *Client) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMe
 	if err != nil {
 		return nil, errors.New("could not persist send intent; no message sent")
 	}
-	m, err := api.Send(ctx, state.Profile.Room, text, requestID, attachments, replyTo)
+	sendCtx, cancelSend := context.WithCancel(ctx)
+	defer cancelSend()
+	flight := &inFlightSend{
+		requestID: requestID,
+		room:      state.Profile.Room,
+		cancel:    cancelSend,
+		resolved:  make(chan chatgpt.Message, 1),
+	}
+	c.mu.Lock()
+	c.inFlight = flight
+	c.mu.Unlock()
+	defer c.clearInFlight(flight)
+
+	m, err := api.Send(sendCtx, state.Profile.Room, text, requestID, attachments, replyTo)
+	c.clearInFlight(flight)
 	if err != nil {
+		select {
+		case echoed := <-flight.resolved:
+			return c.sendResponse(echoed, media, runContext), nil
+		default:
+		}
 		certain := !wasUncertain && isRejection(err)
+		if !certain && ctx.Err() == nil {
+			if found, findErr := c.findRequest(ctx, api, state, requestID, searchFrom); findErr == nil && found != nil && found.ID != "" && found.Sender == state.HumanMember {
+				return c.sendResponse(*found, media, runContext), nil
+			}
+		}
 		var httpErr *chatgpt.HTTPError
 		if errors.As(err, &httpErr) && (httpErr.Status == 401 || httpErr.Status == 403) {
 			c.state(err)
