@@ -626,15 +626,27 @@ func (c *Client) fetchBackfillThreads(ctx context.Context, api *chatgpt.Client, 
 			continue
 		}
 		m.Threads[threadID] = status
-		turns, err := api.TaskTurns(ctx, state.Profile.Room, request, threadID, func(string) bool { return false })
-		if err != nil {
-			if shouldAbortBackfillOnError(ctx, err) {
+		var allTurns []chatgpt.TaskTurn
+		skipped := make(map[string]bool)
+		for {
+			turns, err := api.TaskTurns(ctx, state.Profile.Room, request, threadID, func(turnID string) bool { return skipped[turnID] })
+			allTurns = append(allTurns, turns...)
+			if err == nil {
+				break
+			}
+			if isRetryableTaskError(ctx, err) {
 				return nil, false, err
 			}
-			c.login.Log.Warn().Err(err).Str("task_id", threadID).Msg("Could not backfill ChatGPT task replies")
-			continue
+			logTaskReplyError(c.login.Log.Warn(), err, threadID).Msg("Could not backfill ChatGPT task replies")
+			var turnErr *chatgpt.TaskTurnError
+			if !errors.As(err, &turnErr) || !turnErr.Finished || turnErr.TurnID == "" || skipped[turnErr.TurnID] {
+				break
+			}
+			skipped[turnErr.TurnID] = true
 		}
-		loaded = append(loaded, backfilledThread{id: threadID, turns: turns})
+		if len(allTurns) > 0 {
+			loaded = append(loaded, backfilledThread{id: threadID, turns: allTurns})
+		}
 	}
 	return loaded, !threadsSettled(m.Threads), nil
 }
@@ -848,16 +860,12 @@ func isBridgeableHistoryMessage(state *RoomState, m chatgpt.Message) bool {
 	return hasMessageBody(m) || len(mappedAttachments(m, nil)) > 0
 }
 
-func shouldAbortBackfillOnError(ctx context.Context, err error) bool {
+func isRetryableTaskError(ctx context.Context, err error) bool {
 	if ctx.Err() != nil || isTransportError(err) {
 		return true
 	}
 	var renewalErr *chatgpt.RenewalError
 	if errors.As(err, &renewalErr) {
-		return true
-	}
-	var schemaErr *chatgpt.SchemaError
-	if errors.As(err, &schemaErr) && schemaErr.Truncated {
 		return true
 	}
 	var httpErr *chatgpt.HTTPError
@@ -869,6 +877,14 @@ func shouldAbortBackfillOnError(ctx context.Context, err error) bool {
 			httpErr.Challenge
 	}
 	return false
+}
+
+func shouldAbortBackfillOnError(ctx context.Context, err error) bool {
+	if isRetryableTaskError(ctx, err) {
+		return true
+	}
+	var schemaErr *chatgpt.SchemaError
+	return errors.As(err, &schemaErr) && schemaErr.Truncated
 }
 
 func oldestValidItemID(items []chatgpt.Message) (string, bool) {

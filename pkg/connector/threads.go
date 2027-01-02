@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/beeper/chatgpt-dots/pkg/chatgpt"
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -57,9 +58,9 @@ func taskSyncKey(thread *chatgpt.ThreadStatus) string {
 }
 
 func (c *Client) bridgeTaskItems(ctx context.Context, api *chatgpt.Client, watch *threadMessage, request chatgpt.Message, threadID string) error {
-	turns, err := api.TaskTurns(ctx, watch.Room.Profile.Room, request, threadID, func(turnID string) bool { return watch.TaskTurnsDone[turnID] })
-	if err != nil {
-		return err
+	turns, fetchErr := api.TaskTurns(ctx, watch.Room.Profile.Room, request, threadID, func(turnID string) bool { return watch.TaskTurnsDone[turnID] })
+	if len(turns) == 0 {
+		return fetchErr
 	}
 	root := networkid.MessageID(watch.Message.ID)
 	if card, err := c.connector.bridge.DB.Message.GetFirstPartByID(ctx, c.login.ID, root); err != nil {
@@ -102,7 +103,7 @@ func (c *Client) bridgeTaskItems(ctx context.Context, api *chatgpt.Client, watch
 			watch.TaskTurnsDone[turn.ID] = true
 		}
 	}
-	return nil
+	return fetchErr
 }
 
 func threadsSettled(threads map[string]*chatgpt.ThreadStatus) bool {
@@ -240,6 +241,28 @@ func (c *Client) prepareThreads(state *RoomState, m *chatgpt.Message, existing [
 	watch.Message = *m
 }
 
+func logTaskReplyError(evt *zerolog.Event, err error, threadID string) *zerolog.Event {
+	evt = evt.Err(err).Str("task_id", threadID)
+	var turnErr *chatgpt.TaskTurnError
+	if errors.As(err, &turnErr) && turnErr.TurnID != "" {
+		evt = evt.Str("turn_id", turnErr.TurnID)
+	}
+	var httpErr *chatgpt.HTTPError
+	var schemaErr *chatgpt.SchemaError
+	if errors.As(err, &httpErr) {
+		evt = evt.Str("path", httpErr.Path).Str("detail", httpErr.Body)
+	} else if errors.As(err, &schemaErr) {
+		evt = evt.Str("path", schemaErr.Path).
+			Int64("content_length", schemaErr.ContentLength).
+			Int64("bytes_read", schemaErr.BytesRead).
+			Bool("truncated", schemaErr.Truncated).
+			Str("decode_error", schemaErr.Cause).
+			Str("decode_field", schemaErr.Field).
+			Int64("decode_offset", schemaErr.Offset)
+	}
+	return evt
+}
+
 func (c *Client) refreshThreads(ctx context.Context, api *chatgpt.Client) error {
 	var result error
 	for key, watch := range c.threadMessages {
@@ -249,9 +272,10 @@ func (c *Client) refreshThreads(ctx context.Context, api *chatgpt.Client) error 
 		if time.Now().Before(watch.NextRefresh) {
 			continue
 		}
+		wasFailing := len(watch.TaskFailures) > 0
 		message := watch.Message
 		message.Threads = make(map[string]*chatgpt.ThreadStatus, len(watch.Message.Threads))
-		failed, changed := false, false
+		failed, changed, isolatedOlder := false, false, false
 		for threadID, previous := range watch.Message.Threads {
 			message.Threads[threadID] = previous
 			request := message
@@ -285,28 +309,37 @@ func (c *Client) refreshThreads(ctx context.Context, api *chatgpt.Client) error 
 						watch.TaskFailures = make(map[string]int)
 					}
 					watch.TaskFailures[threadID]++
-					log := c.login.Log.Warn().Err(err).Str("task_id", threadID).Int("attempt", watch.TaskFailures[threadID])
-					var httpErr *chatgpt.HTTPError
-					var schemaErr *chatgpt.SchemaError
-					if errors.As(err, &httpErr) {
-						log = log.Str("path", httpErr.Path).Str("detail", httpErr.Body)
-					} else if errors.As(err, &schemaErr) {
-						log = log.Str("path", schemaErr.Path).
-							Int64("content_length", schemaErr.ContentLength).
-							Int64("bytes_read", schemaErr.BytesRead).
-							Bool("truncated", schemaErr.Truncated).
-							Str("decode_error", schemaErr.Cause).
-							Str("decode_field", schemaErr.Field).
-							Int64("decode_offset", schemaErr.Offset)
-					}
-					log.Msg("Could not bridge ChatGPT task replies")
+					logTaskReplyError(c.login.Log.Warn(), err, threadID).Int("attempt", watch.TaskFailures[threadID]).Msg("Could not bridge ChatGPT task replies")
 				}
-				if err == nil || watch.TaskFailures[threadID] >= taskItemAttempts {
+				if err == nil {
 					if watch.TaskSynced == nil {
 						watch.TaskSynced = make(map[string]string)
 					}
 					watch.TaskSynced[threadID] = key
 					delete(watch.TaskFailures, threadID)
+				} else if watch.TaskFailures[threadID] >= taskItemAttempts {
+					delete(watch.TaskFailures, threadID)
+					var turnErr *chatgpt.TaskTurnError
+					isolated := false
+					if errors.As(err, &turnErr) && turnErr.Finished && turnErr.TurnID != "" && !isRetryableTaskError(ctx, err) {
+						if watch.TaskTurnsDone == nil {
+							watch.TaskTurnsDone = make(map[string]bool)
+						}
+						if !watch.TaskTurnsDone[turnErr.TurnID] {
+							watch.TaskTurnsDone[turnErr.TurnID] = true
+							isolated = true
+						}
+					}
+					if isolated && next.TurnID != "" && turnErr.TurnID != next.TurnID {
+						message.Threads[threadID] = previous
+						failed = true
+						isolatedOlder = true
+					} else {
+						if watch.TaskSynced == nil {
+							watch.TaskSynced = make(map[string]string)
+						}
+						watch.TaskSynced[threadID] = key
+					}
 				} else {
 					message.Threads[threadID] = previous
 					failed = true
@@ -328,6 +361,10 @@ func (c *Client) refreshThreads(ctx context.Context, api *chatgpt.Client) error 
 			continue
 		}
 		switch {
+		case isolatedOlder:
+			watch.Backoff = taskRefreshMin
+		case failed && !wasFailing && len(watch.TaskFailures) > 0:
+			watch.Backoff = taskRefreshMin * 2
 		case failed:
 			watch.Backoff = min(max(watch.Backoff*2, taskRefreshMin), taskRetryMax)
 		case changed:
