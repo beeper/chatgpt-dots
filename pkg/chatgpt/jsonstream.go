@@ -12,6 +12,12 @@ type jsonStreamDecoder interface {
 	decodeJSONStream(dec *json.Decoder) error
 }
 
+type discardJSON struct{}
+
+func (*discardJSON) UnmarshalJSON([]byte) error {
+	return nil
+}
+
 func unexpectedJSONToken(dec *json.Decoder, tok json.Token, want reflect.Type) error {
 	return &json.UnmarshalTypeError{Value: fmt.Sprintf("%T", tok), Type: want, Offset: dec.InputOffset()}
 }
@@ -66,6 +72,6 @@ func decodeJSONArray(dec *json.Decoder, element func() error) error {
 }
 
 func skipJSONValue(dec *json.Decoder) error {
-	var skip json.RawMessage
+	var skip discardJSON
 	return dec.Decode(&skip)
 }
